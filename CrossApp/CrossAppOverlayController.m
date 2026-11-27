@@ -388,8 +388,10 @@ static NSError *CrossAppError(CrossAppErrorCode code, NSString *format, ...) {
         }
         // invokeWithTarget: 单对象参数，主线程执行目标 setter。
         AXStepLog(@"%s invoking target=%llu perform=%llu invokeSel=%llu", [NSString stringWithUTF8String:selName], win, selPerform, selInvokeTarget);
-        remote_msg(proc, inv, selPerform, selInvokeTarget, win, 1, 0);
-        AXStepLog(@"%s invoked", [NSString stringWithUTF8String:selName]);
+        // step15: waitUntilDone=1 卡死——只有 setFrame: 一组日志，后 3 个 setter 全没执行。
+        //   改异步派发（waitUntilDone=0），4 个 setter 连续入主线程队列。
+        remote_msg(proc, inv, selPerform, selInvokeTarget, win, 0, 0);
+        AXStepLog(@"%s invoked(async)", [NSString stringWithUTF8String:selName]);
         return inv;
     };
 
