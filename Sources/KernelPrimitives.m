@@ -14,7 +14,9 @@
 
 #import <UIKit/UIKit.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
+// NOTE: <mach/mach_vm.h> is a stub on the iOS SDK (emits "#error mach_vm.h unsupported").
+// mach_vm_address_t / mach_vm_size_t and the mach_vm_* prototypes we need
+// (mach_vm_deallocate, ...) come from <mach/mach.h> on iOS.
 #import <syslog.h>
 #import <stdlib.h>
 #import <stdarg.h>

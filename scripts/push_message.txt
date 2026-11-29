@@ -1,0 +1,8 @@
+fix: drop <mach/mach_vm.h> on iOS SDK (stub #errors out)
+
+Build failed at KernelPrimitives.m:314 with "mach_vm.h unsupported" plus an
+implicit declaration of mach_vm_deallocate. iOS SDK ships <mach/mach_vm.h> as a
+stub that #errors; the mach_vm_* prototypes and mach_vm_*_t types we need are
+already provided by <mach/mach.h> (same include set TaskRop/vm.m compiles with).
+
+No behavior change - only the include set of the new kernel base layer.
