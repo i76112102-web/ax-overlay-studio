@@ -2,10 +2,12 @@
 #import "RemoteCall.h"
 #import "privateapi.h"
 #import "AXHIDTouchManager.h"
+#import "SBCBCode.h"
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <pthread.h>
 #import <mach/mach.h>
+#import <sys/mman.h>
 #import <string.h>
 #import <sys/sysctl.h>
 #import <stdio.h>
@@ -137,6 +139,13 @@ static void *axp_suspended_worker(void *arg) {
 @property (nonatomic, assign) uint64_t axSelSetFrame;
 @property (nonatomic, assign) CGSize axScreenPtSize;
 @property (nonatomic, assign, readwrite) BOOL remoteMoveSuspended;
+// step39: SpringBoard scoped callback 状态
+@property (nonatomic, assign, readwrite) BOOL springBoardHIDCallbackInstalled;
+@property (nonatomic, assign) uint64_t sbcbRemoteCode;      // SpringBoard RWX 页地址
+@property (nonatomic, assign) uint64_t sbcbRemoteBuffer;    // SpringBoard 共享 buffer 地址
+@property (nonatomic, strong) dispatch_source_t sbcbPollTimer;
+@property (nonatomic, assign) uint64_t sbcbLastKind;
+@property (nonatomic, assign) uint64_t sbcbLastSeq;
 - (void)ax_decorateBubbleOnLayer:(uint64_t)winLayer window:(uint64_t)win;
 @end
 
@@ -694,6 +703,12 @@ static NSError *CrossAppError(CrossAppErrorCode code, NSString *format, ...) {
         AXStepLog(@"HITPROBE end");
     }
 
+    // step39: 窗口落地后，在 SpringBoard 内注册 scoped BKS HID callback，
+    // 让退后台的 AX 仍能收到跨 App 触摸（App 进程 callback 退后台静默已实证）。
+    NSError *cbError = nil;
+    BOOL cbOK = [self installSpringBoardHIDCallbackWithError:&cbError];
+    AXStepLog(@"SBCB install after overlay cbOK=%d err=%@", cbOK ? 1 : 0, cbError.localizedDescription);
+
     return YES;
 }
 
@@ -714,6 +729,171 @@ static void AXStepLog(NSString *fmt, ...) {
     [fh seekToEndOfFile];
     [fh writeData:[stamped dataUsingEncoding:NSUTF8StringEncoding]];
     [fh synchronizeFile];
+}
+
+// step39 — SpringBoard scoped BKS HID callback。
+// 真机三轮对照（ROOT_CAUSE_HITREJECT.md §九）证明：App 进程注册的 BKS callback 退后台即静默，
+// 跨 App 触摸必须由常驻的 SpringBoard 进程接收。此处把一段纯 C callback 机器码写入
+// SpringBoard 的 RWX 页，用 BKSHIDEventRegisterEventCallback 注册；callback 只把 digitizer
+// finger 坐标写入共享 buffer，App 侧用 remoteRead 轮询，复用 AXHIDTouchManager 状态机。
+// 与 AX Pro Max 同源路径：mach_vm 直写代码，绕开 dyld / Library Validation。
+- (BOOL)installSpringBoardHIDCallbackWithError:(NSError **)error {
+    const char *cbEnv = getenv("AXSBCB");
+    if (cbEnv && strcmp(cbEnv, "0") == 0) {
+        AXStepLog(@"SBCB disabled by AXSBCB=0");
+        return NO;
+    }
+    if (self.springBoardHIDCallbackInstalled) {
+        AXStepLog(@"SBCB already installed");
+        return YES;
+    }
+    RemoteCall *proc = (RemoteCall *)self.laraRemoteCall;
+    if (!proc) {
+        if (error) *error = CrossAppError(CrossAppErrorBackendNotReady, @"SBCB: RemoteCall 未绑定");
+        return NO;
+    }
+
+    // ---- 1) 远程解析 5 个 C 函数符号 + 注册函数 ----
+    // BKSHID* 属 dyld shared cache (lib12)，跨进程同址；SpringBoard 内直接 dlsym(RTLD_DEFAULT)。
+    uint64_t nGetType   = remote_alloc_str(proc, "IOHIDEventGetType");
+    uint64_t nGetChild  = remote_alloc_str(proc, "IOHIDEventGetChildren");
+    uint64_t nArrCount  = remote_alloc_str(proc, "CFArrayGetCount");
+    uint64_t nArrGet    = remote_alloc_str(proc, "CFArrayGetValueAtIndex");
+    uint64_t nGetFloat  = remote_alloc_str(proc, "IOHIDEventGetFloatValue");
+    uint64_t nRegister  = remote_alloc_str(proc, "BKSHIDEventRegisterEventCallback");
+    void *dlsymFn = (void *)dlsym(RTLD_DEFAULT, "dlsym");
+    uint64_t fGetType  = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nGetType);
+    uint64_t fGetChild = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nGetChild);
+    uint64_t fArrCount = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nArrCount);
+    uint64_t fArrGet   = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nArrGet);
+    uint64_t fGetFloat = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nGetFloat);
+    uint64_t fRegister = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nRegister);
+    AXStepLog(@"SBCB symbols type=%llx child=%llx count=%llx get=%llx float=%llx reg=%llx",
+              (unsigned long long)fGetType, (unsigned long long)fGetChild,
+              (unsigned long long)fArrCount, (unsigned long long)fArrGet,
+              (unsigned long long)fGetFloat, (unsigned long long)fRegister);
+    if (!fGetType || !fGetChild || !fGetFloat || !fRegister) {
+        if (error) *error = CrossAppError(CrossAppErrorHIDCallbackFailed, @"SBCB: 符号解析失败");
+        return NO;
+    }
+    // 按需补齐 BBS：某些符号 dlsym(RTLD_DEFAULT) 需要框架已加载。
+    const char *bbsPath = "/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices";
+    uint64_t bbsPathMem = remote_alloc_str(proc, bbsPath);
+    uint64_t dlopenFn = (uint64_t)dlsym(RTLD_DEFAULT, "dlopen");
+    RemoteArbCallWithTimeout(15, proc, (void *)dlopenFn, bbsPathMem, (uint64_t)RTLD_LAZY);
+
+    // ---- 2) 远程 RWX 页 + 共享 buffer（一页 16KB，前 0x100 放 buffer，后面放代码）----
+    void *mmapFn = (void *)dlsym(RTLD_DEFAULT, "mmap");
+    if (!mmapFn) {
+        if (error) *error = CrossAppError(CrossAppErrorHIDCallbackFailed, @"SBCB: mmap 符号缺失");
+        return NO;
+    }
+    uint64_t rwx = RemoteArbCallWithTimeout(100, proc, mmapFn, 0, (uint64_t)16384,
+                    (uint64_t)(VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE),
+                    (uint64_t)(MAP_PRIVATE | MAP_ANON), (uint64_t)-1, (uint64_t)0);
+    if (!rwx || rwx == UINT64_MAX) {
+        // 退回 RW 页（无 execute）：callback 会被 PAC/页保护拦，记录后放弃。
+        rwx = RemoteArbCallWithTimeout(100, proc, mmapFn, 0, (uint64_t)16384,
+                    (uint64_t)(VM_PROT_READ | VM_PROT_WRITE),
+                    (uint64_t)(MAP_PRIVATE | MAP_ANON), (uint64_t)-1, (uint64_t)0);
+        AXStepLog(@"SBCB RWX denied, fallback RW page=%llx", (unsigned long long)rwx);
+    } else {
+        AXStepLog(@"SBCB RWX page=%llx", (unsigned long long)rwx);
+    }
+    if (!rwx || rwx == UINT64_MAX) {
+        if (error) *error = CrossAppError(CrossAppErrorHIDCallbackFailed, @"SBCB: mmap 失败");
+        return NO;
+    }
+    uint64_t bufferAddr = rwx;              // buffer 在页首
+    uint64_t codeAddr = rwx + 0x1000;       // 代码在 +0x1000，隔离
+
+    // ---- 3) patch 机器码字面量池：填入真实 buffer / 函数地址 ----
+    uint8_t code[kSBCBCodeLen];
+    memcpy(code, kSBCBCode, kSBCBCodeLen);
+    #define PATCH64(off, val) do { memcpy(code + (off), &(uint64_t){(val)}, 8); } while(0)
+    PATCH64(SBCB_OFF_SHMEM,   bufferAddr);
+    PATCH64(SBCB_OFF_GETTYPE, fGetType);
+    PATCH64(SBCB_OFF_GETCHILD, fGetChild);
+    PATCH64(SBCB_OFF_ARRCOUNT, fArrCount);
+    PATCH64(SBCB_OFF_ARRGET,   fArrGet);
+    PATCH64(SBCB_OFF_GETFLOAT1, fGetFloat);
+    PATCH64(SBCB_OFF_GETFLOAT2, fGetFloat);
+    #undef PATCH64
+    // 先清 buffer 并置 enable=1
+    uint8_t zero[0x100] = {0};
+    zero[0] = 1; // enable
+    if (![proc remote_write:bufferAddr from:zero size:0x100]) {
+        if (error) *error = CrossAppError(CrossAppErrorHIDCallbackFailed, @"SBCB: 写 buffer 失败");
+        return NO;
+    }
+    if (![proc remote_write:codeAddr from:code size:kSBCBCodeLen]) {
+        if (error) *error = CrossAppError(CrossAppErrorHIDCallbackFailed, @"SBCB: 写代码失败");
+        return NO;
+    }
+    // 回读自证：patch 后的关键槽位必须是期望值
+    uint64_t verify = [proc remoteRead64From:codeAddr + SBCB_OFF_SHMEM];
+    if (verify != bufferAddr) {
+        AXStepLog(@"SBCB VERIFY FAIL shmem=%llx expect=%llx", (unsigned long long)verify, (unsigned long long)bufferAddr);
+        if (error) *error = CrossAppError(CrossAppErrorHIDCallbackFailed, @"SBCB: 代码回读不一致");
+        return NO;
+    }
+
+    // ---- 4) 注册 callback（裸函数指针；PAC 由 BKSHID 内部处理，历史实证）----
+    RemoteArbCallWithTimeout(15, proc, (void *)fRegister, codeAddr);
+    AXStepLog(@"SBCB REGISTER called cb=%llx reg=%llx", (unsigned long long)codeAddr, (unsigned long long)fRegister);
+
+    self.sbcbRemoteCode = codeAddr;
+    self.sbcbRemoteBuffer = bufferAddr;
+    self.springBoardHIDCallbackInstalled = YES;
+
+    // ---- 5) App 侧轮询：remoteRead 读共享 buffer，驱动现有状态机 ----
+    __weak typeof(self) weakSelf = self;
+    dispatch_queue_t pollQ = dispatch_queue_create("com.vantahud.sbcb.poll", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, pollQ);
+    dispatch_source_set_timer(timer, dispatch_walltime(NULL, 0), 8 * NSEC_PER_MSEC, 2 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        typeof(self) self = weakSelf;
+        if (!self || !self.springBoardHIDCallbackInstalled) return;
+        RemoteCall *p = (RemoteCall *)self.laraRemoteCall;
+        if (!p) return;
+        uint8_t buf[0x60] = {0};
+        if (![p remoteRead:self.sbcbRemoteBuffer to:buf size:0x60]) return;
+        uint64_t *u = (uint64_t *)buf;
+        uint64_t evCount = u[2];           // +0x10
+        if (evCount == self.sbcbLastSeq) return;   // 无新事件
+        self.sbcbLastSeq = evCount;
+        uint32_t type = *(uint32_t *)(buf + 0x0c);
+        double x, y; memcpy(&x, buf + 0x18, 8); memcpy(&y, buf + 0x20, 8);
+        uint64_t contact = u[9];           // +0x48
+        BOOL isDown = (contact && self.sbcbLastKind == 0);
+        BOOL isUp   = (!contact && self.sbcbLastKind != 0);
+        if (evCount % 30 == 1) {
+            AXStepLog(@"SBCB POLL ev=%llu type=%u contact=%llu pt=(%.1f,%.1f) kind=%llu",
+                      (unsigned long long)evCount, type, (unsigned long long)contact, x, y,
+                      (unsigned long long)(isDown ? 1 : (isUp ? 3 : 2)));
+        }
+        self.sbcbLastKind = contact ? 1 : 0;
+        // 把 SpringBoard 全局触点喂进状态机：DOWN/MOVE/UP 与命中/拖动/tap 判定复用已验证逻辑。
+        [[AXHIDTouchManager sharedManager] ax_feedRemoteTouchX:(CGFloat)x y:(CGFloat)y down:isDown up:isUp];
+    });
+    dispatch_resume(timer);
+    self.sbcbPollTimer = timer;
+
+    AXStepLog(@"SBCB INSTALL OK code=%llx buffer=%llx", (unsigned long long)codeAddr, (unsigned long long)bufferAddr);
+    return YES;
+}
+
+- (void)stopSpringBoardHIDCallback {
+    if (self.sbcbPollTimer) {
+        dispatch_source_cancel(self.sbcbPollTimer);
+        self.sbcbPollTimer = nil;
+    }
+    if (self.sbcbRemoteBuffer && self.laraRemoteCall) {
+        uint8_t disable = 0;
+        [(RemoteCall *)self.laraRemoteCall remote_write:self.sbcbRemoteBuffer from:&disable size:1];
+    }
+    self.springBoardHIDCallbackInstalled = NO;
+    AXStepLog(@"SBCB STOP");
 }
 
 - (BOOL)installCrossAppOverlayWithWindowLevel:(double)windowLevel error:(NSError **)error {
@@ -1275,6 +1455,9 @@ static void AXStepLog(NSString *fmt, ...) {
     AXTeardownLog(@"HID stop: BEFORE");
     [[AXHIDTouchManager sharedManager] stop];
     AXTeardownLog(@"HID stop: AFTER");
+    AXTeardownLog(@"SBCB stop: BEFORE");
+    [self stopSpringBoardHIDCallback];
+    AXTeardownLog(@"SBCB stop: AFTER");
     AXTeardownLog(@"call teardownRemoteCall: BEFORE");
     [self teardownRemoteCall];
     AXTeardownLog(@"call teardownRemoteCall: AFTER");

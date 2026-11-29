@@ -33,6 +33,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 线程安全；HID 状态处理不直接访问 UIKit。
 - (void)ax_updateCenterSnapshot:(CGPoint)center;
 
+/// SpringBoard scoped callback 触点喂入（step39）。
+/// 由 CrossAppOverlayController 轮询共享 buffer 后调用：x/y 为全局屏幕点，
+/// down=触点按下(从未接触->接触)，up=触点抬起，其余为 move。
+/// 命中判定复用球心快照（setFrame 成功后更新），仅命中球附近才进入 DOWN。
+- (void)ax_feedRemoteTouchX:(CGFloat)x y:(CGFloat)y down:(BOOL)down up:(BOOL)up;
+
 /// 调试入口：真机确认 a0/a1/a2 中某个候选就是真实 path 后，才允许使用该候选坐标。
 /// 默认 NO（证据不足时一律拒绝候选坐标）。开启后仍要求唯一候选有效。
 - (void)ax_acceptPathCandidates:(BOOL)accept;

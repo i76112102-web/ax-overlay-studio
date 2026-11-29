@@ -752,6 +752,31 @@ static void axhid_callback(void *a0, void *a1, void *a2, void *a3, void *a4, voi
     AXCenterStore(center);
 }
 
+// step39: SpringBoard scoped callback 触点喂入。共享 buffer 轮询拿到全局触点后调用，
+// 构造成标准 snapshot 送进同一 sStateQueue 状态机，复用 DOWN/MOVE/UP 命中、拖动、tap 判定。
+- (void)ax_feedRemoteTouchX:(CGFloat)x y:(CGFloat)y down:(BOOL)down up:(BOOL)up {
+    if (!atomic_load(&sActive)) return;
+    AXHIDEventSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    if (up) {
+        snap.kind = AXHIDEventKindUp;
+        snap.hasPoint = YES;              // SpringBoard callback 的 UP 也带最后坐标
+    } else if (down) {
+        snap.kind = AXHIDEventKindDown;
+        snap.hasPoint = YES;
+    } else {
+        snap.kind = AXHIDEventKindMove;
+        snap.hasPoint = YES;
+    }
+    snap.point = CGPointMake(x, y);
+    snap.sender = 0;
+    snap.generation = atomic_load(&sGeneration);
+    snap.sequence = 0;
+    snap.monotonicMs = AXNowMs();
+    AXHIDEventSnapshot copy = snap;
+    dispatch_async(sStateQueue, ^{ AXHandleSnapshot(copy); });
+}
+
 // 调试入口：仅在真机 FIELDS/PATHCAND 日志确认 a0/a1/a2 候选中某一个就是真实触点 path 后调用。
 // 默认 NO（证据不足时拒绝使用候选坐标）；开启后仍要求"唯一候选有效"才采信。
 - (void)ax_acceptPathCandidates:(BOOL)accept {

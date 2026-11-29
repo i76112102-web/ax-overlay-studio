@@ -14,7 +14,8 @@ typedef NS_ENUM(NSInteger, CrossAppErrorCode) {
     CrossAppErrorThreadSetState    = 6,
     CrossAppErrorRemoteCallFailed  = 7,
     CrossAppErrorWindowFailed      = 8,
-    CrossAppErrorUnavailable       = 9
+    CrossAppErrorUnavailable       = 9,
+    CrossAppErrorHIDCallbackFailed = 10
 };
 
 // 函数指针表：全部由 lara 的 RemoteCall.m / darksword.m 在 Mac Xcode 工程里绑定。
@@ -69,6 +70,14 @@ typedef struct {
 
 // 单次远程移动超过阈值后熔断，后续 move 请求直接丢弃，防止 RemoteCall 积压拖死 SpringBoard。
 @property (nonatomic, readonly) BOOL remoteMoveSuspended;
+
+// step39: SpringBoard 进程内 scoped BKS HID callback。
+// App 进程注册的 BKS callback 退后台即静默（真机三轮对照证实），跨 App 触摸必须由
+// 常驻的 SpringBoard 进程接收。此 callback 只把 digitizer finger 坐标写入共享 buffer，
+// 命中/状态机由 App 侧轮询复用 AXHIDTouchManager。AXSBCB=0 可关闭。
+- (BOOL)installSpringBoardHIDCallbackWithError:(NSError **)error;
+- (void)stopSpringBoardHIDCallback;
+@property (nonatomic, readonly) BOOL springBoardHIDCallbackInstalled;
 
 // 当前球中心坐标（本地缓存），供拖动垫初始化。
 - (CGPoint)currentOverlayCenter;
