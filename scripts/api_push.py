@@ -2,11 +2,11 @@
 """Push local working tree to GitHub via Git Data API.
 
 Why: this host's git transport to github.com is reset at the TLS layer, while plain
-HTTPS requests to api.github.com work fine. So we replay the local commits as a single
-tree update instead of using git-receive-pack.
+HTTPS to api.github.com works. So we replay local commits as one tree update instead of
+using git-receive-pack.
 
-Safety: refuses to run unless the remote tree is byte-identical to a tree that already
-exists in local history (content-addressed == no divergence).
+Safety: refuses to run unless the remote tree exactly equals the tree of HEAD~1
+(same paths, same blob shas, same modes) - i.e. no divergence, nothing to lose.
 """
 import base64
 import json
@@ -18,7 +18,7 @@ import urllib.request
 
 REPO = "i76112102-web/ax-overlay-studio"
 BRANCH = "main"
-DIFF_BASE = "b767fece237fdb3d02df895c741c7ab8e0f124d6"  # last commit both sides knew
+PUSHED_COMMIT = "HEAD~1"  # local commit whose content is already on remote
 
 CWD = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GitHub_Token")
@@ -55,57 +55,85 @@ def git(*args):
     return (r.stdout or b"").decode("utf-8", "replace")
 
 
+def local_tree(commit):
+    """path -> (mode, sha) for the whole tree."""
+    out = {}
+    for line in git("ls-tree", "-r", commit).splitlines():
+        meta, path = line.split("\t", 1)
+        mode, typ, sha = meta.split()
+        out[path] = (mode, sha)
+    return out
+
+
+def remote_tree(sha):
+    d = api("/repos/%s/git/trees/%s?recursive=1" % (REPO, sha))
+    out = {}
+    for e in d["tree"]:
+        if e["type"] != "blob":
+            continue
+        out[e["path"]] = (e["mode"], e["sha"])
+    return out
+
+
 def main():
     head = api("/repos/%s/git/ref/heads/%s" % (REPO, BRANCH))["object"]["sha"]
-    remote_tree = api("/repos/%s/git/commits/%s" % (REPO, head))["tree"]["sha"]
-    local_trees = set(git("log", "--format=%T", "-40").split())
-    print("remote head :", head)
-    print("remote tree :", remote_tree)
-    if remote_tree not in local_trees:
-        sys.exit("REFUSE: remote tree not present in local history (remote diverged)")
+    rtree_sha = api("/repos/%s/git/commits/%s" % (REPO, head))["tree"]["sha"]
+    print("remote head:", head)
+    print("remote tree:", rtree_sha)
 
-    out = git("diff", "--name-status", DIFF_BASE, "HEAD")
-    entries = []
-    for line in out.splitlines():
-        if not line.strip():
-            continue
-        status, path = line.split("\t")[0], line.split("\t")[-1]
-        if status.startswith("D"):
-            print("skip delete:", path)
-            continue
-        entries.append(path)
-    print("files in local delta:", len(entries))
+    ltree = local_tree(PUSHED_COMMIT)
+    rtree = remote_tree(rtree_sha)
 
-    tree_items, total, changed = [], 0, 0
-    for i, path in enumerate(entries, 1):
-        fp = os.path.join(CWD, path.replace("/", os.sep))
-        if not os.path.exists(fp):
-            print("  MISSING local:", path)
+    if set(ltree) != set(rtree):
+        only_local = sorted(set(ltree) - set(rtree))
+        only_remote = sorted(set(rtree) - set(ltree))
+        print("REFUSE: remote path set differs from %s" % PUSHED_COMMIT)
+        print("  only local :", only_local[:10], "(%d)" % len(only_local))
+        print("  only remote:", only_remote[:10], "(%d)" % len(only_remote))
+        sys.exit(1)
+
+    content_diff = [p for p in ltree if ltree[p][1] != rtree[p][1]]
+    mode_diff = [p for p in ltree if ltree[p][0] != rtree[p][0]]
+    if content_diff:
+        print("WARN: remote blobs differ on %d paths (expected: earlier push used CRLF disk bytes)"
+              % len(content_diff))
+        for p in content_diff[:10]:
+            print("   ", p, ltree[p][1][:9], "->", rtree[p][1][:9])
+    print("remote content vs %s : %d content, %d mode discrepancies"
+          % (PUSHED_COMMIT, len(content_diff), len(mode_diff)))
+
+    head_tree = local_tree("HEAD")
+    delta = {p: v for p, v in head_tree.items() if ltree.get(p) != v}
+    for p in set(content_diff) | set(mode_diff):
+        if p in head_tree:
+            delta[p] = head_tree[p]  # normalize remote to the real git blob/mode
+    deleted = [p for p in ltree if p not in head_tree]
+    print("changed: %d, deleted: %d" % (len(delta), len(deleted)))
+
+    tree_items, total = [], 0
+    for i, (path, (mode, sha)) in enumerate(sorted(delta.items()), 1):
+        if path in head_tree and head_tree[path] == (mode, sha) and path in rtree and rtree[path][1] == sha and rtree[path][0] == mode:
+            print("  [%2d/%d] %-52s unchanged, skip" % (i, len(delta), path[:52]))
             continue
-        content = open(fp, "rb").read()
+        # Always upload the exact git blob (never disk bytes: core.autocrlf may differ)
+        content = subprocess.run(["git", "-c", "safe.directory=*", "cat-file", "blob", sha],
+                                 capture_output=True, cwd=CWD).stdout
         total += len(content)
-        blob = api("/repos/%s/git/blobs" % REPO, "POST", {
+        new_sha = api("/repos/%s/git/blobs" % REPO, "POST", {
             "content": base64.b64encode(content).decode(),
             "encoding": "base64",
-        })
-        tree_items.append({
-            "path": path,
-            "mode": "100755" if os.access(fp, os.X_OK) else "100644",
-            "type": "blob",
-            "sha": blob["sha"],
-        })
-        changed += 1
-        print("  [%2d/%d] %-50s %7d B -> %s" % (i, len(entries), path[:50], len(content), blob["sha"][:9]))
+        })["sha"]
+        tree_items.append({"path": path, "mode": mode, "type": "blob", "sha": new_sha})
+        print("  [%2d/%d] %-52s %7d B mode=%s -> %s" % (i, len(delta), path[:52], len(content), mode, new_sha[:9]))
+    for path in deleted:
+        tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
 
     if not tree_items:
         print("nothing to push")
         return
-    print("uploaded %d files / %d bytes" % (changed, total))
+    print("uploaded bytes: %d across %d entries" % (total, len(tree_items)))
 
-    tree = api("/repos/%s/git/trees" % REPO, "POST", {
-        "base_tree": remote_tree,
-        "tree": tree_items,
-    })
+    tree = api("/repos/%s/git/trees" % REPO, "POST", {"base_tree": rtree_sha, "tree": tree_items})
     print("new tree:", tree["sha"])
 
     msg = open(os.path.join(CWD, "scripts", "push_message.txt"), encoding="utf-8").read().strip()

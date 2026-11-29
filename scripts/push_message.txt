@@ -1,8 +1,9 @@
-test: fix self-test probe (kernel address is not a user mapping) + add self-map roundtrip
+chore: harden api_push.py (git blob source + mode/tree divergence guard)
 
-sb_proc_page=FAIL was a bad test, not a broken primitive: it asked vmmapremotepage() for a
-KERNEL heap address, but vmmapremotepage() resolves USER pages inside the target vm_map.
+The first push uploaded disk bytes for 48 files, which set mode 100755 on everything
+(Windows os.access) and pushed CRLF content for 9 files, so the remote tree stopped
+matching local history.
 
-Replace it with a real end-to-end check: mmap a page in this process, write a signature,
-reflect it through vmmapremotepage(our vm_map, our user address) and memcmp. The old
-kernel-address probe stays as an explicitly expected-FAIL sanity line.
+Now: modes come from `git ls-tree`, content from `git cat-file blob`, and the tool refuses
+to run unless the remote tree matches HEAD~1 path-for-path (content + mode), with
+content/mode discrepancies normalized in the same commit.
