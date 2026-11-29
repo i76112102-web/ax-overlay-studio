@@ -325,8 +325,14 @@ static void AXFinishTouch(CGPoint endPoint, AXHIDEndReason reason, uint64_t gen,
     uint64_t curGen = atomic_load(&sGeneration);
     if (allowTap && tap && gen == curGen) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (atomic_load(&sActive) && gen == atomic_load(&sGeneration) && tap) tap();   // generation 校验（P0-06）
+            if (atomic_load(&sActive) && gen == atomic_load(&sGeneration) && tap) {
+                AXHIDLog(@"TAPHANDLER seq=%llu dispatched", (unsigned long long)seq);
+                tap();   // generation 校验（P0-06）
+            }
         });
+    }
+    if (allowTap && !tap) {
+        AXHIDLog(@"TAPHANDLER seq=%llu DROPPED: tapHandler=nil", (unsigned long long)seq);
     }
     AXHIDLog([NSString stringWithFormat:@"END seq=%llu gen=%llu reason=%@ dur=%.3f dist=%.1f tap=%d",
               (unsigned long long)seq, (unsigned long long)gen, AXReasonName(reason), duration, dist, allowTap]);

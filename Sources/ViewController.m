@@ -563,7 +563,14 @@ static NSString *NSStringFromLaunchState(AXLaunchState state) {
     // 进度 100% 与服务完成绑定：HUD 安装成功后即视为服务完成，再拉起目标 App。
     [self setLaunchState:AXLaunchStateCompleted progress:1.0f
                   status:@"服务启动完成 · 100%"];
-    [self launchTargetAppAfterServiceReady];
+    // AXNOLAUNCH=1：服务完成但不拉起目标 App，让 VantaHUD 保持前台，
+    // 用于验证 App 进程 HID callback 在前台的点球 → CONTROL 面板闭环。
+    const char *noLaunch = getenv("AXNOLAUNCH");
+    if (noLaunch != NULL && strcmp(noLaunch, "1") == 0) {
+        NSLog(@"[AXLaunch] AXNOLAUNCH=1 -> skip launchTargetApp, stay foreground");
+    } else {
+        [self launchTargetAppAfterServiceReady];
+    }
 }
 
 - (void)startHIDChainForOverlay {
