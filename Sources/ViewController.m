@@ -91,6 +91,16 @@ static NSString *NSStringFromLaunchState(AXLaunchState state) {
     // 绕开 AXAccessibilityAudit.perform_press 对自定义 UIButton 不触发 TouchUpInside 的问题。
     const char *autoEnv = getenv("AXAUTO");
     if (autoEnv != NULL && strcmp(autoEnv, "1") == 0) {
+        // AXHIDFIRST=1：内核 ds_run 会打死"之后"注册的 BKS HID callback（真机对照：
+        // 内核注入后注册 → CALLBACK_HITS=0；无内核注入 → CALLBACK_ALIVE=1）。
+        // 因此在内核注入之前先用真实 handler 注册 HID（0.3s），内核注入延后到 2.0s。
+        // 后续 installOverlayForLaunch 再次调用 startHIDChainForOverlay 时
+        // AXHIDTouchManager 的 once 保护会 skip 注册，保留这次内核前注册的 callback。
+        const char *hidFirst = getenv("AXHIDFIRST");
+        if (hidFirst != NULL && strcmp(hidFirst, "1") == 0) {
+            NSLog(@"[AXLaunch] AXHIDFIRST=1 -> register real HID handler before kernel init");
+            [self performSelector:@selector(startHIDChainForOverlay) withObject:nil afterDelay:0.3];
+        }
         [self performSelector:@selector(autoSequence) withObject:nil afterDelay:2.0];
     }
 
@@ -115,11 +125,13 @@ static NSString *NSStringFromLaunchState(AXLaunchState state) {
         return;
     }
     [hid ax_setEvidenceCapture:YES];
-    // step32 对照实验：AXREGAFTER=1 时不在启动阶段注册 HID，
-    // 只在 overlay 注入完成后的 startHIDChainForOverlay 里做唯一一次注册。
+    // AXHIDFIRST/AXREGAFTER=1：独立入口只开采集，不注册。
+    // 注册交给 startHIDChainForOverlay（AXHIDFIRST 在内核前，否则在 overlay 后）。
     const char *regAfter = getenv("AXREGAFTER");
-    if (regAfter != NULL && strcmp(regAfter, "1") == 0) {
-        NSLog(@"[AXEVIDENCE] AXREGAFTER=1 -> defer HID registration until after overlay install");
+    const char *hidFirst = getenv("AXHIDFIRST");
+    if ((regAfter != NULL && strcmp(regAfter, "1") == 0) ||
+        (hidFirst != NULL && strcmp(hidFirst, "1") == 0)) {
+        NSLog(@"[AXEVIDENCE] defer HID registration to startHIDChainForOverlay (AXHIDFIRST/AXREGAFTER)");
         return;
     }
     BOOL ok = [hid startWithCenterProvider:^CGPoint(void) {
