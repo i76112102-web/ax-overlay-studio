@@ -78,8 +78,10 @@ static void stage_flush(void) {
                                withIntermediateDirectories:YES
                                                 attributes:nil
                                                      error:nil];
+    /* non-atomic: avoid the temp-file + rename path that can race the
+     * still-fragile post-exploit kernel state */
     [log writeToFile:[dir stringByAppendingPathComponent:@"kxp_stage.log"]
-          atomically:YES
+          atomically:NO
             encoding:NSUTF8StringEncoding
                error:nil];
 }
@@ -133,13 +135,14 @@ int main(int argc, char **argv) {
         {
             rc = kxp_escape_sandbox();
             stage_add("sandbox escape", rc);
-            int fd = open("/var/mobile/.kxp_probe", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            stage_note("write /var/mobile: %s", fd >= 0 ? "ok" : strerror(errno));
-            if (fd >= 0) { close(fd); unlink("/var/mobile/.kxp_probe"); }
+            /* sandbox_escape() already self-verifies via /var/mobile/.sbx_test;
+             * avoid an extra create/unlink in the fragile window */
+            stage_note("verified inside sandbox_escape");
         }
 
         /* Filesystem I/O is safe now: persist progress before the riskier
          * task-port / list-walk stages. */
+        usleep(300 * 1000);
         stage_flush();
 
         /* ---- 4. kread sanity ---- */
