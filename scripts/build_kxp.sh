@@ -82,6 +82,8 @@ COMMON_FLAGS=(
 LINK_FRAMEWORKS=(
   -framework Foundation
   -framework UIKit
+  -framework CoreGraphics
+  -framework QuartzCore
   -framework IOKit
   -framework CoreFoundation
   -F"$SDK/System/Library/PrivateFrameworks"
