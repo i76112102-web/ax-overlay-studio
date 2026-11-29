@@ -1,5 +1,18 @@
 #import "AppDelegate.h"
 #import "ViewController.h"
+#import "CrossAppOverlayController.h"
+#import <UIKit/UIKit.h>
+#import <syslog.h>
+#import <stdarg.h>
+#import <unistd.h>
+
+static void AXAppLifeLog(NSString *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    NSString *line = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    syslog(LOG_NOTICE, "[AXTEARDOWN] %s", line.UTF8String ?: "");
+}
 
 @implementation AppDelegate
 
@@ -14,6 +27,34 @@ didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     self.window.rootViewController = root;
     [self.window makeKeyAndVisible];
     return YES;
+}
+
+- (void)applicationWillResignActive:(UIApplication *)application {
+    // 切到其它 App：保留红球（跨 App 悬浮核心需求），也保留 RemoteCall，
+    // 这样杀掉 App 时还能用它把红球 setHidden。
+    AXAppLifeLog(@"applicationWillResignActive ENTER");
+    self.window.hidden = YES;
+    AXAppLifeLog(@"applicationWillResignActive EXIT hidden=YES");
+}
+
+- (void)applicationWillEnterForeground:(UIApplication *)application {
+    AXAppLifeLog(@"applicationWillEnterForeground ENTER");
+    self.window.hidden = NO;
+    AXAppLifeLog(@"applicationWillEnterForeground EXIT hidden=NO");
+}
+
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+    AXAppLifeLog(@"applicationDidEnterBackground ENTER (no teardown performed)");
+}
+
+- (void)applicationWillTerminate:(UIApplication *)application {
+    // 上划杀掉 App：先移除红球，再安全销毁 RemoteCall。
+    // 顺序不能反：RemoteCall 销毁后就没有通道隐藏 SpringBoard 里的窗口了。
+    // 同时避免 trojan 线程返回 FAKE_LR_TROJAN(0x401) 打崩 SpringBoard → 锁屏。
+    AXAppLifeLog(@"applicationWillTerminate ENTER pid=%d", getpid());
+    AXAppLifeLog(@"applicationWillTerminate BEFORE removeCrossAppOverlayAndTeardown");
+    [[CrossAppOverlayController sharedController] removeCrossAppOverlayAndTeardown];
+    AXAppLifeLog(@"applicationWillTerminate AFTER removeCrossAppOverlayAndTeardown");
 }
 
 @end

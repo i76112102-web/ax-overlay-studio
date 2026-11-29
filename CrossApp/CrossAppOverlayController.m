@@ -1,6 +1,7 @@
 #import "CrossAppOverlayController.h"
 #import "RemoteCall.h"
 #import "privateapi.h"
+#import "AXHIDTouchManager.h"
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <pthread.h>
@@ -9,6 +10,9 @@
 #import <sys/sysctl.h>
 #import <stdio.h>
 #import <stdlib.h>
+#import <math.h>
+#import <syslog.h>
+#import <stdarg.h>
 
 /* iOS SDK does not ship libproc.h; these symbols live in libSystem. */
 #ifndef PROC_ALLPIDS
@@ -22,6 +26,52 @@ extern int proc_name(int pid, void *buffer, int buffersize);
 
 // 用户态 pid 枚举诊断（显示在状态栏）
 char g_axp_pid_diag[256] = {0};
+
+// 退出链路专用 syslog 标签：dvt oslog 可直接过滤 [AXTEARDOWN]。
+static void AXTeardownLog(NSString *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    NSString *line = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    const char *utf8 = line.UTF8String ?: "";
+    syslog(LOG_NOTICE, "[AXTEARDOWN] %s", utf8);
+}
+
+// step28: CONTROL 面板阶段日志，dvt oslog 可直接过滤 [AXPANEL]。
+static void AXPanelLog(NSString *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    NSString *line = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    syslog(LOG_NOTICE, "[AXPANEL] %s", line.UTF8String ?: "");
+}
+
+// AXStepLog 定义在本文件较靠后位置，先声明避免隐式声明。
+static void AXStepLog(NSString *fmt, ...);
+
+// 只做只读用户态枚举，不修改 g_axp_pid_diag / RemoteCall override。
+static pid_t AXTeardownCurrentSpringBoardPID(void) {
+    char nm[64] = {0};
+    pid_t sbPid = -1;
+    int pids[4096] = {0};
+    int pcount = proc_listpids(PROC_ALLPIDS, 0, pids, (int)sizeof(pids));
+    for (int i = 0; pcount > 0 && i < pcount; i++) {
+        if (pids[i] <= 0) continue;
+        memset(nm, 0, sizeof(nm));
+        if (proc_name(pids[i], nm, sizeof(nm)) <= 0) continue;
+        if (strcmp(nm, "SpringBoard") == 0) { sbPid = (pid_t)pids[i]; break; }
+    }
+    if (sbPid <= 0) {
+        for (int pid = 1; pid < 1000; pid++) {
+            memset(nm, 0, sizeof(nm));
+            if (proc_name(pid, nm, sizeof(nm)) > 0 && strcmp(nm, "SpringBoard") == 0) {
+                sbPid = (pid_t)pid;
+                break;
+            }
+        }
+    }
+    return sbPid;
+}
 
 NSString *const CrossAppErrorDomain = @"CrossAppErrorDomain";
 
@@ -64,6 +114,30 @@ static void *axp_suspended_worker(void *arg) {
 @property (nonatomic, assign) uint64_t axSelInvokeTarget;
 @property (nonatomic, assign) uint64_t axSelPerform;
 @property (nonatomic, assign) uint64_t axClsNSInvocation;
+// step28: 面板建树复用的远程类/selector 缓存
+@property (nonatomic, assign) uint64_t axSelGetReturn;
+@property (nonatomic, assign) uint64_t axClsNSString;
+@property (nonatomic, assign) uint64_t axClsCALayer;
+@property (nonatomic, assign) uint64_t axClsCATextLayer;
+@property (nonatomic, assign) uint64_t axClsUIColor;
+@property (nonatomic, assign) uint64_t axSelStringUTF8;
+@property (nonatomic, assign) uint64_t axSelAllocInit;
+@property (nonatomic, assign) uint64_t axPanelWindow;
+@property (nonatomic, assign) uint64_t axPanelRootLayer;
+@property (nonatomic, assign) BOOL axPanelVisible;
+@property (nonatomic, assign) BOOL axPanelInstalled;
+// step29: 红球视觉层。面板链路已验证的 CALayer/CATextLayer 原语，失败一律降级回纯色球。
+@property (nonatomic, assign) uint64_t axBallDecorRoot;
+@property (nonatomic, assign) BOOL axBallDecorated;
+// step30: 拖动链路去阻塞化。RemoteCall 只在串行队列上跑，主线程永不做远程调用。
+@property (nonatomic, strong) dispatch_queue_t axRemoteQueue;
+@property (nonatomic, assign) CGPoint axPendingMoveCenter;
+@property (nonatomic, assign) BOOL axMoveScheduled;
+@property (nonatomic, assign) NSUInteger axMoveAppliedCount;
+@property (nonatomic, assign) uint64_t axSelSetFrame;
+@property (nonatomic, assign) CGSize axScreenPtSize;
+@property (nonatomic, assign, readwrite) BOOL remoteMoveSuspended;
+- (void)ax_decorateBubbleOnLayer:(uint64_t)winLayer window:(uint64_t)win;
 @end
 
 @implementation CrossAppOverlayController
@@ -84,7 +158,15 @@ static void *axp_suspended_worker(void *arg) {
         _vtableBound = NO;
         _remoteWindowAddress = 0;
         _remoteBubbleView = 0;
-        _bubbleCenter = CGPointMake(350, 310);  // step19: 初始中心 = frame(320,280,60,60) 的中心
+        // 默认放在左侧，避开 iPhone 右侧电源键（y≈250–350 与旧球心 y=310 完全重叠，
+        // 右手点球时虎口压到电源键会直接熄屏）。AXBALLX/AXBALLY 可覆盖，便于现场调位。
+        CGFloat bx = 70, by = 310;
+        const char *ex = getenv("AXBALLX"), *ey = getenv("AXBALLY");
+        if (ex) { CGFloat v = (CGFloat)atof(ex); if (isfinite(v)) bx = v; }
+        if (ey) { CGFloat v = (CGFloat)atof(ey); if (isfinite(v)) by = v; }
+        _bubbleCenter = CGPointMake(bx, by);
+        _axRemoteQueue = dispatch_queue_create("com.yourteam.axoverlay.remote", DISPATCH_QUEUE_SERIAL);
+        _axScreenPtSize = CGSizeMake(393.0, 852.0);
     }
     return self;
 }
@@ -286,7 +368,11 @@ static NSError *CrossAppError(CrossAppErrorCode code, NSString *format, ...) {
     }
 
     printf("(crossapp) SpringBoard pid (userspace) = %d [%s]\n", sbPid, g_axp_pid_diag);
-    [RemoteCall setTargetPidOverride:(sbPid > 0 ? sbPid : 0)];
+    // 内核按名扫描 proc_find_named_from_self 在 iOS 18.1/A17 上对 SpringBoard 失准；
+    // 用户态枚举到的 pid 通过 override 直接走 proc_find_pid_from_self，更可靠。
+    if (sbPid > 0) {
+        [RemoteCall setTargetPidOverride:sbPid];
+    }
 
     // 必须在 ds_run() 成功之后调用；RemoteCall 依赖内核 R/W 拿目标 task port。
     RemoteCall *rc = [[RemoteCall alloc] initWithProcess:@"SpringBoard" useMigFilterBypass:NO];
@@ -387,6 +473,11 @@ static NSError *CrossAppError(CrossAppErrorCode code, NSString *format, ...) {
     self.axSelInvokeTarget = selInvokeTarget;
     self.axSelPerform = selPerform;
     self.axClsNSInvocation = clsNSInvocation;
+    self.axSelGetReturn = selGetReturn;
+    // step30: setFrame: 每次 move 都 remote_sel 会在远端重复分配字符串，120Hz 下直接堆爆。
+    // 这里一次解析，后面全部复用。屏幕尺寸也在主线程取一次，避免 HID/队列线程碰 UIKit。
+    self.axSelSetFrame = remote_sel(proc, "setFrame:");
+    self.axScreenPtSize = [UIScreen mainScreen].bounds.size;
 
     // 辅助：构造 invocation 并主线程 invokeWithTarget:。argPtr/argSize 为 nil/0 表示无参数。
     // 参数本身是普通指针/整数，setArgument:atIndex: 是纯结构体拷贝，trojan 线程安全。
@@ -425,12 +516,22 @@ static NSError *CrossAppError(CrossAppErrorCode code, NSString *format, ...) {
         return invokeSetterOn(win, selName, argPtr, argSize);
     };
 
-    // 1) 悬浮球 frame 60x60，右侧中部吸边。CGRect 走 setArgument 结构体拷贝。
-    CGRect bubbleFrame = CGRectMake(320, 280, 60, 60);
+    // 1) 悬浮球 frame 60x60，左侧中部吸边（避开右侧电源键）。CGRect 走 setArgument 结构体拷贝。
+    //    位置由 bubbleCenter 派生，AXBALLX/AXBALLY 已在 init 中生效。
+    CGFloat bs = 60.0;
+    CGRect bubbleFrame = CGRectMake(self.bubbleCenter.x - bs/2.0,
+                                    self.bubbleCenter.y - bs/2.0, bs, bs);
     invokeSetter("setFrame:", &bubbleFrame, sizeof(bubbleFrame));
     // step20: 打持久 tag，供下次 install 遍历清理。
     uint64_t tagVal = AX_BALL_TAG;
     invokeSetter("setTag:", &tagVal, sizeof(tagVal));
+
+    // step27: 让红球窗口本身接收全局触摸。普通野生 UIWindow 默认 hitTest 不参与 SpringBoard 事件链，
+    // 参考 AX 的 HID 全局坐标方案时仍需要窗口层 userInteractionEnabled=YES + opaque=NO。
+    BOOL interactive = YES;
+    invokeSetter("setUserInteractionEnabled:", &interactive, sizeof(interactive));
+    BOOL opaque = NO;
+    invokeSetter("setOpaque:", &opaque, sizeof(opaque));
 
     // step17: 主线程执行返回对象的 selector（如 +redColor），用 getReturnValue: 纯内存拷贝读回，
     //   彻底绕开 trojan 线程 objc_retainAutoreleaseReturnValue 消费 fake LR=0x401 的崩溃链。
@@ -465,6 +566,8 @@ static NSError *CrossAppError(CrossAppErrorCode code, NSString *format, ...) {
         invokeSetterOn(winLayer, "setCornerRadius:", &radius, sizeof(radius));
         BOOL masks = YES;
         invokeSetterOn(winLayer, "setMasksToBounds:", &masks, sizeof(masks));
+        // step29: 叠加描边/高光/AX 符号。失败自动降级回纯色球，不影响显示链路。
+        [self ax_decorateBubbleOnLayer:winLayer window:win];
     }
 
     // 3) windowLevel = 10000000（AX 实测值），double 走 setArgument 8 字节。
@@ -477,7 +580,15 @@ static NSError *CrossAppError(CrossAppErrorCode code, NSString *format, ...) {
     //   改用 setHidden:NO 让窗口参与合成显示，但不夺 keyWindow，不会拉下锁屏。
     //   BOOL 参数经 NSInvocation setArgument: 编码（走方法签名 char 类型），主线程 invoke。
     BOOL shown = NO;
-    invokeSetter("setHidden:", &shown, sizeof(shown));
+    // step36 对照实验：AXBALLHIDDEN=1 时不显示窗口（保持 hidden=YES），
+    // 用于判定"HID 回调静默"是否由 SpringBoard 窗口变为可见触发（焦点/合成层变化），
+    // 而不是由 RemoteCall 活动本身触发。
+    const char *hiddenEnv = getenv("AXBALLHIDDEN");
+    if (hiddenEnv != NULL && strcmp(hiddenEnv, "1") == 0) {
+        AXStepLog(@"AXBALLHIDDEN=1 -> skip setHidden:NO, window stays hidden");
+    } else {
+        invokeSetter("setHidden:", &shown, sizeof(shown));
+    }
 
     self.remoteBubbleView = win;
     self.remoteWindowAddress = win;
@@ -504,22 +615,46 @@ static NSError *CrossAppError(CrossAppErrorCode code, NSString *format, ...) {
     // 仅 AXHANDLER=1 触发，沿用已验证窗口和 NSInvocation 链，不改动红球主体逻辑。
     const char *handlerEnv = getenv("AXHANDLER");
     if (handlerEnv != NULL && strcmp(handlerEnv, "1") == 0) {
-        AXStepLog(@"HANDLER begin pid=%d win=%llu", proc.pid, win);
         const char *bundlePath = [[[NSBundle mainBundle] bundlePath] fileSystemRepresentation];
-        NSString *dylibPath = [NSString stringWithFormat:@"%s/Frameworks/libAXOverlayHandler.dylib", bundlePath ?: ""];
-        uint64_t p = remote_alloc_str(proc, dylibPath.fileSystemRepresentation);
-        AXStepLog(@"HANDLER path=%@ remotePath=%llu", dylibPath, p);
-        uint64_t h = RemoteArbCallWithTimeout(15, proc, dlopen, p, (uint64_t)RTLD_NOW);
-        AXStepLog(@"HANDLER dlopen=%llu", h);
-        if (h != 0) {
-            uint64_t probeName = remote_alloc_str(proc, "AXHandlerProbe");
-            uint64_t attachName = remote_alloc_str(proc, "AXHandlerAttach");
+        // 诊断：本地工作区把产物名改成 libVantaHandler.dylib，但 CI 基线 workflow
+        // 仍构建 libAXOverlayHandler.dylib。历史 dlopen=0 可能混入了"产物名不匹配"。
+        // 这里同时探测两个候选，并在每次失败后读回 dlerror，一次拿到真实根因：
+        //   a) image not found        -> 路径/产物名问题
+        //   b) Library Validation     -> 自签 dylib 被 SpringBoard 平台签名校验拒绝
+        NSArray<NSString *> *candidates = @[
+            [NSString stringWithFormat:@"%s/Frameworks/libVantaHandler.dylib", bundlePath ?: ""],
+            [NSString stringWithFormat:@"%s/Frameworks/libAXOverlayHandler.dylib", bundlePath ?: ""],
+        ];
+        for (NSString *dylibPath in candidates) {
+            AXStepLog(@"HANDLER begin pid=%d win=%llu path=%@", proc.pid, win, dylibPath);
+            BOOL localExists = [[NSFileManager defaultManager] fileExistsAtPath:dylibPath];
+            AXStepLog(@"HANDLER localExists=%d", localExists);
+            uint64_t p = remote_alloc_str(proc, dylibPath.fileSystemRepresentation);
+            AXStepLog(@"HANDLER remotePath=%llu", p);
+            uint64_t h = RemoteArbCallWithTimeout(15, proc, dlopen, p, (uint64_t)RTLD_NOW);
+            AXStepLog(@"HANDLER dlopen=%llu", h);
+            if (h == 0) {
+                // dlerror 无形参；ARM64 下多传一个被忽略的 x0 实参是安全的，
+                // 同时避免宏展开出零长度复合字面量触发编译警告。
+                uint64_t errPtr = RemoteArbCallWithTimeout(10, proc, dlerror, (uint64_t)0);
+                AXStepLog(@"HANDLER dlerror ptr=%llu", errPtr);
+                if (errPtr != 0) {
+                    char errBuf[512] = {0};
+                    BOOL ok = [proc remoteRead:errPtr to:errBuf size:sizeof(errBuf) - 1];
+                    errBuf[sizeof(errBuf) - 1] = '\0';
+                    AXStepLog(@"HANDLER dlerror read=%d msg=%s", ok, errBuf);
+                }
+                continue;
+            }
+            uint64_t probeName = remote_alloc_str(proc, "VantaHandlerProbe");
+            uint64_t attachName = remote_alloc_str(proc, "VantaHandlerAttach");
             uint64_t probe = RemoteArbCallWithTimeout(15, proc, dlsym, h, probeName);
             uint64_t attach = RemoteArbCallWithTimeout(15, proc, dlsym, h, attachName);
             AXStepLog(@"HANDLER dlsym probe=%llu attach=%llu", probe, attach);
             if (probe != 0) RemoteArbCallWithTimeout(15, proc, (void *)(uintptr_t)probe, (uint64_t)0x1234);
             if (attach != 0) RemoteArbCallWithTimeout(15, proc, (void *)(uintptr_t)attach, win);
             AXStepLog(@"HANDLER attach done");
+            break;
         }
         AXStepLog(@"HANDLER end");
     }
@@ -600,6 +735,12 @@ static void AXStepLog(NSString *fmt, ...) {
 - (BOOL)moveOverlayToPoint:(CGPoint)point error:(NSError **)error {
     RemoteCall *proc = (RemoteCall *)self.laraRemoteCall;
     uint64_t win = self.remoteWindowAddress;
+    // step30: 主线程禁止 RemoteCall。历史崩溃 0x8BADF00D 就是主线程卡在 waitexc。
+    if ([NSThread isMainThread]) {
+        NSLog(@"[AXMOVE] REFUSE main-thread RemoteCall move (%.1f,%.1f)", point.x, point.y);
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"主线程禁止远程移动");
+        return NO;
+    }
     if (proc == nil || win == 0 || self.axClsNSInvocation == 0) {
         if (error) *error = CrossAppError(CrossAppErrorBackendNotReady,
                                           @"跨 App 球未安装或 invocation 未缓存");
@@ -607,26 +748,538 @@ static void AXStepLog(NSString *fmt, ...) {
     }
     // 记录圆心，frame 以 60x60 反推原点；吸边限制在屏幕内。
     CGFloat size = 60.0;
-    CGFloat originX = MAX(0, MIN(point.x - size/2.0, [UIScreen mainScreen].bounds.size.width - size));
-    CGFloat originY = MAX(0, MIN(point.y - size/2.0, [UIScreen mainScreen].bounds.size.height - size));
-    self.bubbleCenter = CGPointMake(originX + size/2.0, originY + size/2.0);
+    CGSize screen = self.axScreenPtSize;
+    if (screen.width < 100.0 || screen.height < 100.0) screen = CGSizeMake(393.0, 852.0);
+    CGFloat originX = MAX(0, MIN(point.x - size/2.0, screen.width - size));
+    CGFloat originY = MAX(0, MIN(point.y - size/2.0, screen.height - size));
+    CGPoint requestedCenter = CGPointMake(originX + size/2.0, originY + size/2.0);
     CGRect frame = CGRectMake(originX, originY, size, size);
 
-    uint64_t targetSel = remote_sel(proc, "setFrame:");
-    if (targetSel == 0) return NO;
+    uint64_t targetSel = self.axSelSetFrame;
+    if (targetSel == 0) {
+        targetSel = remote_sel(proc, "setFrame:");
+        self.axSelSetFrame = targetSel;
+    }
+    if (targetSel == 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"远程 setFrame: selector=0");
+        return NO;
+    }
     uint64_t sig = remote_msg(proc, win, self.axSelSigFor, targetSel, 0, 0, 0);
-    if (sig == 0) return NO;
+    if (sig == 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"远程 methodSignatureForSelector:=0");
+        return NO;
+    }
     uint64_t inv = remote_msg(proc, self.axClsNSInvocation, self.axSelInvWithSig, sig, 0, 0, 0);
-    if (inv == 0) return NO;
-    remote_msg(proc, inv, self.axSelSetSelector, targetSel, 0, 0, 0);
-    [proc remote_write:proc.trojanMem from:&frame size:sizeof(frame)];
-    remote_msg(proc, inv, self.axSelSetArg, proc.trojanMem, 2, 0, 0);
-    remote_msg(proc, inv, self.axSelPerform, self.axSelInvokeTarget, win, 1, 0);
+    if (inv == 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"远程 invocationWithMethodSignature:=0");
+        return NO;
+    }
+    if (remote_msg(proc, inv, self.axSelSetSelector, targetSel, 0, 0, 0) != 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"远程 setSelector: 返回非0");
+        return NO;
+    }
+    BOOL wrote = [proc remote_write:proc.trojanMem from:&frame size:sizeof(frame)];
+    if (!wrote) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"远程写入 frame 失败");
+        return NO;
+    }
+    if (remote_msg(proc, inv, self.axSelSetArg, proc.trojanMem, 2, 0, 0) != 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"远程 setArgument: 返回非0");
+        return NO;
+    }
+    if (remote_msg(proc, inv, self.axSelPerform, self.axSelInvokeTarget, win, 1, 0) != 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"远程 invokeWithTarget: 返回非0");
+        return NO;
+    }
+    // P0-05/P1-04: 远程操作全部成功后才更新已确认坐标；失败时保留上一次真实位置。
+    @synchronized (self) {
+        self.bubbleCenter = requestedCenter;
+    }
+    // P0-05: 写入线程安全 center 快照供 HID 队列命中判断（只读，不调用 UIKit）。
+    [[AXHIDTouchManager sharedManager] ax_updateCenterSnapshot:requestedCenter];
     return YES;
 }
 
+- (void)requestOverlayMoveToPoint:(CGPoint)point {
+    if (self.remoteMoveSuspended) {
+        return;
+    }
+    @synchronized (self) {
+        self.axPendingMoveCenter = point;
+        if (self.axMoveScheduled) {
+            return;   // 已有排队的 drain，最新点会覆盖上一个，天然合并中间帧
+        }
+        self.axMoveScheduled = YES;
+    }
+    dispatch_async(self.axRemoteQueue, ^{
+        [self ax_drainPendingMoves];
+    });
+}
+
+// 串行消费待移动点：一次只发一个远程 setFrame，低延迟时继续追最新点。
+// 单次超时即熔断，绝不让 RemoteCall 积压把 SpringBoard 一起拖死。
+- (void)ax_drainPendingMoves {
+    for (;;) {
+        CGPoint target;
+        @synchronized (self) {
+            if (!self.axMoveScheduled) return;
+            target = self.axPendingMoveCenter;
+        }
+        if (self.remoteMoveSuspended) {
+            @synchronized (self) { self.axMoveScheduled = NO; }
+            return;
+        }
+        NSTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+        NSError *moveError = nil;
+        BOOL ok = [self moveOverlayToPoint:target error:&moveError];
+        NSTimeInterval cost = CFAbsoluteTimeGetCurrent() - t0;
+        self.axMoveAppliedCount += 1;
+        if (!ok) {
+            self.remoteMoveSuspended = YES;
+            NSLog(@"[AXMOVE] suspended after failure ok=0 cost=%.3f err=%@",
+                  cost, moveError.localizedDescription ?: @"-");
+            @synchronized (self) { self.axMoveScheduled = NO; }
+            return;
+        }
+        if (cost > 0.8) {
+            self.remoteMoveSuspended = YES;
+            NSLog(@"[AXMOVE] suspended slow call cost=%.3f (threshold 0.8s)", cost);
+            @synchronized (self) { self.axMoveScheduled = NO; }
+            return;
+        }
+        if ((self.axMoveAppliedCount % 10) == 1) {
+            NSLog(@"[AXMOVE] applied #%lu (%.1f,%.1f) cost=%.3f",
+                  (unsigned long)self.axMoveAppliedCount, target.x, target.y, cost);
+        }
+        @synchronized (self) {
+            if (CGPointEqualToPoint(self.axPendingMoveCenter, target)) {
+                self.axMoveScheduled = NO;
+                return;
+            }
+        }
+    }
+}
+
+- (void)requestControlPanelToggle {
+    dispatch_async(self.axRemoteQueue, ^{
+        NSError *panelError = nil;
+        BOOL ok = [self toggleRemoteControlPanelWithError:&panelError];
+        NSLog(@"[AXPANEL] toggle from tap ok=%d visible=%d err=%@",
+              ok ? 1 : 0, [self isRemoteControlPanelVisible] ? 1 : 0,
+              panelError.localizedDescription ?: @"-");
+    });
+}
+
 - (CGPoint)currentOverlayCenter {
-    return self.bubbleCenter;
+    @synchronized (self) {
+        return self.bubbleCenter;
+    }
+}
+
+// ============================================================================
+// step28: CONTROL 面板 —— 纯 RemoteCall + NSInvocation 在 SpringBoard 内建树。
+// 原则：返回对象/结构体的 selector 全部走 NSInvocation + 主线程 invokeWithTarget:；
+// trojan 线程只跑 C 函数与纯内存拷贝；禁止裸 remote_msg 返回对象（fake LR 崩溃）。
+// 独立面板 UIWindow，避免被红球 win.layer 的 masksToBounds 裁切。
+// 交互由本进程 HID 全局坐标判定，面板窗口 userInteractionEnabled=NO。
+// ============================================================================
+
+- (uint64_t)ax_panelInvokeSetterOn:(uint64_t)target selector:(const char *)selName argPtr:(void *)argPtr argSize:(size_t)argSize {
+    RemoteCall *proc = (RemoteCall *)self.laraRemoteCall;
+    if (proc == nil || self.axClsNSInvocation == 0 || target == 0) return 0;
+    uint64_t targetSel = remote_sel(proc, selName);
+    if (targetSel == 0) return 0;
+    uint64_t sig = remote_msg(proc, target, self.axSelSigFor, targetSel, 0, 0, 0);
+    if (sig == 0) return 0;
+    uint64_t inv = remote_msg(proc, self.axClsNSInvocation, self.axSelInvWithSig, sig, 0, 0, 0);
+    if (inv == 0) return 0;
+    remote_msg(proc, inv, self.axSelSetSelector, targetSel, 0, 0, 0);
+    if (argPtr != NULL && argSize > 0) {
+        if (![proc remote_write:proc.trojanMem from:argPtr size:argSize]) return 0;
+        remote_msg(proc, inv, self.axSelSetArg, proc.trojanMem, 2, 0, 0);
+    }
+    remote_msg(proc, inv, self.axSelPerform, self.axSelInvokeTarget, target, 1, 0);
+    return inv;
+}
+
+- (uint64_t)ax_panelInvokeObjectGetter:(const char *)selName onTarget:(uint64_t)target {
+    RemoteCall *proc = (RemoteCall *)self.laraRemoteCall;
+    if (proc == nil || self.axClsNSInvocation == 0 || target == 0) return 0;
+    uint64_t targetSel = remote_sel(proc, selName);
+    if (targetSel == 0) return 0;
+    uint64_t sig = remote_msg(proc, target, self.axSelSigFor, targetSel, 0, 0, 0);
+    if (sig == 0) return 0;
+    uint64_t inv = remote_msg(proc, self.axClsNSInvocation, self.axSelInvWithSig, sig, 0, 0, 0);
+    if (inv == 0) return 0;
+    remote_msg(proc, inv, self.axSelSetSelector, targetSel, 0, 0, 0);
+    remote_msg(proc, inv, self.axSelPerform, self.axSelInvokeTarget, target, 1, 0);
+    remote_msg(proc, inv, self.axSelGetReturn, proc.trojanMem, 0, 0, 0);
+    return [proc remoteRead64From:proc.trojanMem];
+}
+
+- (uint64_t)ax_panelInvokeObjectGetter:(const char *)selName onTarget:(uint64_t)target argPtr:(void *)argPtr argSize:(size_t)argSize {
+    RemoteCall *proc = (RemoteCall *)self.laraRemoteCall;
+    if (proc == nil || self.axClsNSInvocation == 0 || target == 0) return 0;
+    uint64_t targetSel = remote_sel(proc, selName);
+    if (targetSel == 0) return 0;
+    uint64_t sig = remote_msg(proc, target, self.axSelSigFor, targetSel, 0, 0, 0);
+    if (sig == 0) return 0;
+    uint64_t inv = remote_msg(proc, self.axClsNSInvocation, self.axSelInvWithSig, sig, 0, 0, 0);
+    if (inv == 0) return 0;
+    remote_msg(proc, inv, self.axSelSetSelector, targetSel, 0, 0, 0);
+    if (argPtr != NULL && argSize > 0) {
+        if (![proc remote_write:proc.trojanMem from:argPtr size:argSize]) return 0;
+        remote_msg(proc, inv, self.axSelSetArg, proc.trojanMem, 2, 0, 0);
+    }
+    remote_msg(proc, inv, self.axSelPerform, self.axSelInvokeTarget, target, 1, 0);
+    remote_msg(proc, inv, self.axSelGetReturn, proc.trojanMem, 0, 0, 0);
+    return [proc remoteRead64From:proc.trojanMem];
+}
+
+- (uint64_t)ax_panelNSStringFromUTF8:(const char *)cstr {
+    RemoteCall *proc = (RemoteCall *)self.laraRemoteCall;
+    if (proc == nil || cstr == NULL || self.axClsNSString == 0) return 0;
+    // 用独立 malloc 缓冲区，避免 remote_alloc_str 在 stack fallback 模式下
+    // 返回 trojanMem 内地址，被随后 setArgument: 写入同一区域时自我覆盖。
+    size_t len = strlen(cstr) + 1;
+    uint64_t remoteCString = RemoteArbCall(proc, malloc, (uint64_t)len);
+    if (remoteCString == 0) return 0;
+    if (![proc remote_write:remoteCString from:cstr size:len]) return 0;
+    uint64_t result = [self ax_panelInvokeObjectGetter:"stringWithUTF8String:" onTarget:self.axClsNSString argPtr:&remoteCString argSize:sizeof(remoteCString)];
+    RemoteArbCall(proc, free, remoteCString);
+    AXPanelLog(@"NSString arg=0x%llx remoteC=0x%llx result=0x%llx", (unsigned long long)(uintptr_t)cstr, (unsigned long long)remoteCString, (unsigned long long)result);
+    return result;
+}
+
+// step29: 给红球叠加视觉细节（描边环 + 高光 + 中心符号）。
+// 完全复用面板链路已验证的远程 CALayer/CATextLayer/UIColor→CGColor 原语。
+// 任何一步失败都只跳过该子层；底层红底圆是兜底，显示链路不受影响。
+// AXPLAINBALL=1 时整体跳过，回退原来的纯色圆，便于 A/B 对照。
+- (void)ax_decorateBubbleOnLayer:(uint64_t)winLayer window:(uint64_t)win {
+    const char *plain = getenv("AXPLAINBALL");
+    if (plain != NULL && strcmp(plain, "1") == 0) {
+        AXPanelLog(@"BALLDECOR skipped (AXPLAINBALL=1)");
+        return;
+    }
+    // step30: 分段门控。视觉装饰已改为 CGColor-free（见下），仍保留门控便于回归。
+    //   AXDECOR_STEP=root   → 仅根层(frame/corner/masks)，挂到 winLayer
+    //   AXDECOR_STEP=border → root + 描边(CALayer 默认黑色 borderColor)
+    //   AXDECOR_STEP=text   → root + AX 文字(CATextLayer 默认黑色 foregroundColor)
+    //   AXDECOR_STEP=all    → 全部（默认）
+    const char *stepEnv = getenv("AXDECOR_STEP");
+    // 默认关闭 CATextLayer 文字分支：远程 setString:/setAlignmentMode: 用远程 NSString，
+    // 真机证实会触发 CoverSheet 锁屏（46161298016 回归）。黑环描边已满足"非纯色块"诉求。
+    // 仅当显式 AXDECOR_STEP=text|all 时才开启，供后续单独研究，不进默认路径。
+    BOOL wantBorder = YES, wantText = NO;
+    if (stepEnv != NULL) {
+        wantBorder = wantText = NO;
+        if (strcmp(stepEnv, "border") == 0)      wantBorder = YES;
+        else if (strcmp(stepEnv, "text") == 0)   wantText = YES;
+        else if (strcmp(stepEnv, "all") == 0)    { wantBorder = wantText = YES; }
+        // "root" 或其它值 → 全关，只保留根层
+    }
+    AXPanelLog(@"BALLDECOR stepEnv=%s border=%d text=%d",
+               stepEnv ?: "(null)", wantBorder, wantText);
+    RemoteCall *proc = (RemoteCall *)self.laraRemoteCall;
+    if (proc == nil || winLayer == 0) {
+        AXPanelLog(@"BALLDECOR skipped (proc=nil or layer=0)");
+        return;
+    }
+
+    // 需要 CALayer / CATextLayer 类，用面板已经缓存的；未缓存则现取一次。
+    // 注意：不再取 UIColor 类，也不再调用任何 CGColor getter —— 这一步是锁屏元凶。
+    uint64_t clsLayer = self.axClsCALayer != 0 ? self.axClsCALayer : remote_getClass(proc, "CALayer");
+    uint64_t clsText  = self.axClsCATextLayer != 0 ? self.axClsCATextLayer : remote_getClass(proc, "CATextLayer");
+    uint64_t selInit  = self.axSelAllocInit != 0 ? self.axSelAllocInit : remote_sel(proc, "init");
+    if (clsLayer == 0 || selInit == 0) {
+        AXPanelLog(@"BALLDECOR skip: clsLayer=%llu selInit=%llu",
+                   (unsigned long long)clsLayer, (unsigned long long)selInit);
+        return;
+    }
+
+    // CGColor-free 视觉：
+    //   - 描边：只设 borderWidth，用 CALayer 默认 borderColor（系统黑色），
+    //     完全不读 CGColor。黑环叠在红球上立刻形成层次。
+    //   - 符号：CATextLayer 只设 string/fontSize/alignment，
+    //     默认 foregroundColor 为黑色，AX 字样在红底上可见。
+    //   - 高光：原半透明白高光依赖 CGColor，已移除；改用根层 zPosition/opacity 提供质感。
+    // 装饰根层：内缩 1pt，避免 borderWidth 被 winLayer.masksToBounds 裁掉。
+    uint64_t decor = RemoteArbCall(proc, objc_alloc, clsLayer);
+    if (decor == 0) { AXPanelLog(@"BALLDECOR decor alloc=0"); return; }
+    remote_msg(proc, decor, self.axSelPerform, selInit, 0, 1, 0);
+    CGRect full = CGRectMake(1, 1, 58, 58);
+    [self ax_panelInvokeSetterOn:decor selector:"setFrame:" argPtr:&full argSize:sizeof(full)];
+    CGFloat dr = 29.0;
+    [self ax_panelInvokeSetterOn:decor selector:"setCornerRadius:" argPtr:&dr argSize:sizeof(dr)];
+    BOOL dm = YES;
+    [self ax_panelInvokeSetterOn:decor selector:"setMasksToBounds:" argPtr:&dm argSize:sizeof(dm)];
+    CGFloat zRoot = 10.0;
+    [self ax_panelInvokeSetterOn:decor selector:"setZPosition:" argPtr:&zRoot argSize:sizeof(zRoot)];
+    if (wantBorder) {
+        CGFloat borderW = 4.0;
+        uint64_t rBorder = [self ax_panelInvokeSetterOn:decor selector:"setBorderWidth:" argPtr:&borderW argSize:sizeof(borderW)];
+        // 刻意不调用 setBorderColor: —— CALayer 默认黑色即描边色，避免远程 CGColor。
+        AXPanelLog(@"BALLDECOR borderW inv=0x%llx", (unsigned long long)rBorder);
+    }
+
+    // 中心符号：AX 字样，用 CATextLayer 默认黑色前景色，不碰 CGColor。
+    if (clsText != 0 && wantText) {
+        // ax_panelNSStringFromUTF8: 依赖 self.axClsNSString，该缓存只在面板安装阶段
+        // 才赋值；装饰早于面板安装调用，此时仍为 0，会让 AX 字样静默跳过（str=0）。
+        // 现场取一次 NSString 类兜底。
+        if (self.axClsNSString == 0) {
+            self.axClsNSString = remote_getClass(proc, "NSString");
+        }
+        uint64_t nsStr = [self ax_panelNSStringFromUTF8:"AX"];
+        uint64_t txt = RemoteArbCall(proc, objc_alloc, clsText);
+        AXPanelLog(@"BALLDECOR text cls=0x%llx str=0x%llx txt=0x%llx",
+                   (unsigned long long)clsText, (unsigned long long)nsStr, (unsigned long long)txt);
+        if (nsStr != 0 && txt != 0) {
+            remote_msg(proc, txt, self.axSelPerform, selInit, 0, 1, 0);
+            CGRect tr = CGRectMake(0, 16, 58, 28);
+            uint64_t rFrame = [self ax_panelInvokeSetterOn:txt selector:"setFrame:" argPtr:&tr argSize:sizeof(tr)];
+            uint64_t rStr   = [self ax_panelInvokeSetterOn:txt selector:"setString:" argPtr:&nsStr argSize:sizeof(nsStr)];
+            uint64_t alignCenter = [self ax_panelNSStringFromUTF8:"center"];
+            uint64_t rAlign = 0;
+            if (alignCenter) rAlign = [self ax_panelInvokeSetterOn:txt selector:"setAlignmentMode:" argPtr:&alignCenter argSize:sizeof(alignCenter)];
+            CGFloat fs = 20.0;
+            uint64_t rFont = [self ax_panelInvokeSetterOn:txt selector:"setFontSize:" argPtr:&fs argSize:sizeof(fs)];
+            CGFloat zText = 12.0;
+            [self ax_panelInvokeSetterOn:txt selector:"setZPosition:" argPtr:&zText argSize:sizeof(zText)];
+            // 刻意不调用 setForegroundColor: —— CATextLayer 默认黑色即前景色。
+            uint64_t rAdd = [self ax_panelInvokeSetterOn:decor selector:"addSublayer:" argPtr:&txt argSize:sizeof(txt)];
+            AXPanelLog(@"BALLDECOR text align=0x%llx frame=0x%llx str=0x%llx alignSet=0x%llx font=0x%llx add=0x%llx",
+                       (unsigned long long)alignCenter, (unsigned long long)rFrame, (unsigned long long)rStr,
+                       (unsigned long long)rAlign, (unsigned long long)rFont, (unsigned long long)rAdd);
+        }
+    }
+
+    uint64_t rRoot = [self ax_panelInvokeSetterOn:winLayer selector:"addSublayer:" argPtr:&decor argSize:sizeof(decor)];
+    self.axBallDecorRoot = decor;
+    self.axBallDecorated = YES;
+    AXPanelLog(@"BALLDECOR done(cgfree) step=%s decor=0x%llx rootAdd=0x%llx",
+               stepEnv ?: "all", (unsigned long long)decor, (unsigned long long)rRoot);
+}
+
+- (BOOL)installRemoteControlPanelWithError:(NSError **)error {
+    RemoteCall *proc = (RemoteCall *)self.laraRemoteCall;
+    if (proc == nil || self.axClsNSInvocation == 0 || self.remoteWindowAddress == 0) {
+        if (error) *error = CrossAppError(CrossAppErrorBackendNotReady, @"跨 App 球未安装或 invocation 未缓存，无法构建面板");
+        return NO;
+    }
+    AXPanelLog(@"INSTALL begin pid=%d ballWin=0x%llx", proc.pid, (unsigned long long)self.remoteWindowAddress);
+
+    self.axClsNSString    = remote_getClass(proc, "NSString");
+    self.axClsCALayer     = remote_getClass(proc, "CALayer");
+    self.axClsCATextLayer = remote_getClass(proc, "CATextLayer");
+    self.axClsUIColor     = remote_getClass(proc, "UIColor");
+    uint64_t clsUIWindow  = remote_getClass(proc, "UIWindow");
+    self.axSelAllocInit   = remote_sel(proc, "init");
+    uint64_t selPerform   = self.axSelPerform;
+    AXPanelLog(@"classes NSString=%llu CALayer=%llu CATextLayer=%llu UIColor=%llu UIWindow=%llu", (unsigned long long)self.axClsNSString, (unsigned long long)self.axClsCALayer, (unsigned long long)self.axClsCATextLayer, (unsigned long long)self.axClsUIColor, (unsigned long long)clsUIWindow);
+    if (self.axClsCALayer == 0 || self.axClsCATextLayer == 0 || self.axClsNSString == 0 || clsUIWindow == 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"SpringBoard 内解析 CALayer/CATextLayer/NSString/UIWindow 失败");
+        return NO;
+    }
+
+    uint64_t panelWin = RemoteArbCall(proc, objc_alloc, clsUIWindow);
+    if (panelWin == 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"objc_alloc(UIWindow)=0");
+        return NO;
+    }
+    remote_msg(proc, panelWin, selPerform, self.axSelAllocInit, 0, 1, 0);
+    CGRect panelFrame = CGRectMake(20, 60, 320, 260);
+    [self ax_panelInvokeSetterOn:panelWin selector:"setFrame:" argPtr:&panelFrame argSize:sizeof(panelFrame)];
+    double panelLevel = 9999999.0;
+    [self ax_panelInvokeSetterOn:panelWin selector:"setWindowLevel:" argPtr:&panelLevel argSize:sizeof(panelLevel)];
+    BOOL interact = NO;
+    [self ax_panelInvokeSetterOn:panelWin selector:"setUserInteractionEnabled:" argPtr:&interact argSize:sizeof(interact)];
+    uint64_t panelWinLayer = [self ax_panelInvokeObjectGetter:"layer" onTarget:panelWin];
+    AXPanelLog(@"panelWin=0x%llx layer=0x%llx", (unsigned long long)panelWin, (unsigned long long)panelWinLayer);
+    if (panelWinLayer == 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"取 panelWin.layer 失败");
+        return NO;
+    }
+
+    uint64_t panel = RemoteArbCall(proc, objc_alloc, self.axClsCALayer);
+    if (panel == 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"objc_alloc(CALayer)=0");
+        return NO;
+    }
+    remote_msg(proc, panel, selPerform, self.axSelAllocInit, 0, 1, 0);
+    CGRect rootFrame = CGRectMake(0, 0, 320, 260);
+    [self ax_panelInvokeSetterOn:panel selector:"setFrame:" argPtr:&rootFrame argSize:sizeof(rootFrame)];
+    CGFloat radius = 16.0;
+    [self ax_panelInvokeSetterOn:panel selector:"setCornerRadius:" argPtr:&radius argSize:sizeof(radius)];
+    BOOL masks = YES;
+    [self ax_panelInvokeSetterOn:panel selector:"setMasksToBounds:" argPtr:&masks argSize:sizeof(masks)];
+    uint64_t black = [self ax_panelInvokeObjectGetter:"blackColor" onTarget:self.axClsUIColor];
+    CGFloat alpha = 0.72;
+    uint64_t translucent = black ? [self ax_panelInvokeObjectGetter:"colorWithAlphaComponent:" onTarget:black argPtr:&alpha argSize:sizeof(alpha)] : 0;
+    uint64_t blackCG = translucent ? [self ax_panelInvokeObjectGetter:"CGColor" onTarget:translucent] : 0;
+    if (blackCG) [self ax_panelInvokeSetterOn:panel selector:"setBackgroundColor:" argPtr:&blackCG argSize:sizeof(blackCG)];
+    AXPanelLog(@"panel root=0x%llx bgCG=0x%llx", (unsigned long long)panel, (unsigned long long)blackCG);
+
+    uint64_t white = [self ax_panelInvokeObjectGetter:"whiteColor" onTarget:self.axClsUIColor];
+    uint64_t whiteCG = white ? [self ax_panelInvokeObjectGetter:"CGColor" onTarget:white] : 0;
+    const char *rows[3] = {
+        "AX Pro Max CONTROL",
+        "绘制功能 | 进阶功能 | 设置功能",
+        "版本说明 | 主题设置     [退出 HUD]"
+    };
+    for (int i = 0; i < 3; i++) {
+        uint64_t nsStr = [self ax_panelNSStringFromUTF8:rows[i]];
+        if (nsStr == 0) { AXPanelLog(@"row %d string=0 SKIP", i); continue; }
+        uint64_t txt = RemoteArbCall(proc, objc_alloc, self.axClsCATextLayer);
+        if (txt == 0) { AXPanelLog(@"row %d alloc=0 SKIP", i); continue; }
+        remote_msg(proc, txt, selPerform, self.axSelAllocInit, 0, 1, 0);
+        CGRect rowRect = CGRectMake(16, 20 + i * 76, 288, 60);
+        [self ax_panelInvokeSetterOn:txt selector:"setFrame:" argPtr:&rowRect argSize:sizeof(rowRect)];
+        [self ax_panelInvokeSetterOn:txt selector:"setString:" argPtr:&nsStr argSize:sizeof(nsStr)];
+        CGFloat fontSize = (i == 0) ? 20.0 : 15.0;
+        [self ax_panelInvokeSetterOn:txt selector:"setFontSize:" argPtr:&fontSize argSize:sizeof(fontSize)];
+        if (whiteCG) [self ax_panelInvokeSetterOn:txt selector:"setForegroundColor:" argPtr:&whiteCG argSize:sizeof(whiteCG)];
+        [self ax_panelInvokeSetterOn:panel selector:"addSublayer:" argPtr:&txt argSize:sizeof(txt)];
+        AXPanelLog(@"row %d txt=0x%llx added", i, (unsigned long long)txt);
+    }
+
+    [self ax_panelInvokeSetterOn:panelWinLayer selector:"addSublayer:" argPtr:&panel argSize:sizeof(panel)];
+    BOOL hidden = YES;
+    [self ax_panelInvokeSetterOn:panelWin selector:"setHidden:" argPtr:&hidden argSize:sizeof(hidden)];
+    self.axPanelWindow = panelWin;
+    self.axPanelRootLayer = panel;
+    self.axPanelInstalled = YES;
+    self.axPanelVisible = NO;
+    AXPanelLog(@"INSTALL done panelWin=0x%llx root=0x%llx hidden=YES", (unsigned long long)panelWin, (unsigned long long)panel);
+    return YES;
+}
+
+- (BOOL)setRemoteControlPanelHidden:(BOOL)hidden error:(NSError **)error {
+    if (!self.axPanelInstalled || self.axPanelWindow == 0) {
+        NSError *installErr = nil;
+        if (![self installRemoteControlPanelWithError:&installErr]) {
+            if (error) *error = installErr;
+            return NO;
+        }
+    }
+    uint64_t r = [self ax_panelInvokeSetterOn:self.axPanelWindow selector:"setHidden:" argPtr:&hidden argSize:sizeof(hidden)];
+    if (r == 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"面板窗口 setHidden: 调用失败");
+        return NO;
+    }
+    self.axPanelVisible = !hidden;
+    AXPanelLog(@"SET HIDDEN=%d done panelWin=0x%llx", hidden ? 1 : 0, (unsigned long long)self.axPanelWindow);
+    return YES;
+}
+
+- (BOOL)toggleRemoteControlPanelWithError:(NSError **)error {
+    BOOL show = !self.axPanelVisible;
+    return [self setRemoteControlPanelHidden:!show error:error];
+}
+
+- (BOOL)isRemoteControlPanelVisible {
+    return self.axPanelVisible;
+}
+
+- (void)teardownRemoteCall {
+    RemoteCall *rc = self.laraRemoteCall;
+    AXTeardownLog(@"teardownRemoteCall ENTER rc=%d", (int)(rc != nil));
+    if (rc == nil) {
+        AXTeardownLog(@"teardownRemoteCall SKIP (rc=nil)");
+        return;
+    }
+    int rcPid = (int)rc.pid;
+    pid_t sbBefore = AXTeardownCurrentSpringBoardPID();
+    AXStepLog(@"TEARDOWN begin pid=%d", rcPid);
+    AXTeardownLog(@"teardownRemoteCall BEFORE destroyRemoteCall rcPid=%d sbPID(before)=%d", rcPid, sbBefore);
+    int destroyRet = [rc destroyRemoteCall];
+    AXTeardownLog(@"teardownRemoteCall AFTER destroyRemoteCall ret=%d rcPid=%d", destroyRet, rcPid);
+    self.laraRemoteCall = nil;
+    self.vtableBound = NO;
+    memset(&_vtable, 0, sizeof(_vtable));
+    pid_t sbAfter = AXTeardownCurrentSpringBoardPID();
+    AXTeardownLog(@"teardownRemoteCall AFTER clear sbPID(after)=%d (before=%d) chan=%d", sbAfter, sbBefore, sbAfter == sbBefore);
+    AXStepLog(@"TEARDOWN done");
+}
+
+- (void)removeCrossAppOverlayAndTeardown {
+    RemoteCall *proc = (RemoteCall *)self.laraRemoteCall;
+    uint64_t win = self.remoteWindowAddress;
+    pid_t sbEnter = AXTeardownCurrentSpringBoardPID();
+    AXTeardownLog(@"removeCrossAppOverlayAndTeardown ENTER pid=%d win=0x%llx sbPID=%d", proc ? (int)proc.pid : -1, (unsigned long long)win, sbEnter);
+    AXStepLog(@"REMOVE+TEARDOWN begin pid=%d win=%llu", proc ? proc.pid : -1, win);
+
+    if (proc != nil && win != 0 && self.axClsNSInvocation != 0) {
+        // 在 SpringBoard 主线程对窗口执行 setHidden:YES，复用 install 时验证过的
+        // NSInvocation invokeWithTarget: 路径，规避 trojan 线程 objc 返回优化崩溃。
+        uint64_t targetSel = remote_sel(proc, "setHidden:");
+        AXTeardownLog(@"setHidden: targetSel=0x%llu", (unsigned long long)targetSel);
+        if (targetSel != 0) {
+            uint64_t sig = remote_msg(proc, win, self.axSelSigFor, targetSel, 0, 0, 0);
+            AXTeardownLog(@"setHidden: methodSignature ret=0x%llu", (unsigned long long)sig);
+            if (sig != 0) {
+                uint64_t inv = remote_msg(proc, self.axClsNSInvocation, self.axSelInvWithSig, sig, 0, 0, 0);
+                AXTeardownLog(@"setHidden: invocationWithSignature ret=0x%llu", (unsigned long long)inv);
+                if (inv != 0) {
+                    uint64_t rSetSel = remote_msg(proc, inv, self.axSelSetSelector, targetSel, 0, 0, 0);
+                    AXTeardownLog(@"setHidden: setSelector ret=%llu", (unsigned long long)rSetSel);
+                    BOOL hidden = YES;
+                    BOOL wroteHidden = [proc remote_write:proc.trojanMem from:&hidden size:sizeof(hidden)];
+                    AXTeardownLog(@"setHidden: remote_write(hidden=YES)=%d", wroteHidden ? 1 : 0);
+                    uint64_t rSetArg = remote_msg(proc, inv, self.axSelSetArg, proc.trojanMem, 2, 0, 0);
+                    AXTeardownLog(@"setHidden: setArgument ret=%llu", (unsigned long long)rSetArg);
+                    AXTeardownLog(@"setHidden: BEFORE invokeWithTarget win=0x%llx", (unsigned long long)win);
+                    uint64_t rInvoke = remote_msg(proc, inv, self.axSelPerform, self.axSelInvokeTarget, win, 1, 0);
+                    AXTeardownLog(@"setHidden: AFTER invokeWithTarget ret=%llu", (unsigned long long)rInvoke);
+                    AXStepLog(@"REMOVE setHidden:YES invoked on win=%llu", win);
+                } else {
+                    AXTeardownLog(@"setHidden: SKIP invoke (invocation=0)");
+                }
+            } else {
+                AXTeardownLog(@"setHidden: SKIP invoke (methodSignature=0)");
+            }
+        } else {
+            AXTeardownLog(@"setHidden: SKIP invoke (targetSel=0)");
+        }
+    } else {
+        AXTeardownLog(@"setHidden: SKIP (proc=%d win=0x%llx invocation=0x%llx)", (int)(proc != nil), (unsigned long long)win, (unsigned long long)self.axClsNSInvocation);
+    }
+    pid_t sbAfterHidden = AXTeardownCurrentSpringBoardPID();
+    AXTeardownLog(@"after setHidden stage sbPID=%d (enter=%d) chan=%d", sbAfterHidden, sbEnter, sbAfterHidden == sbEnter);
+
+    // step28: 球窗口隐藏后同步隐藏 CONTROL 面板窗口，避免遗留孤儿面板。
+    if (proc != nil && self.axPanelWindow != 0) {
+        BOOL panelHidden = YES;
+        uint64_t panelRet = [self ax_panelInvokeSetterOn:self.axPanelWindow
+                                               selector:"setHidden:"
+                                                 argPtr:&panelHidden
+                                                argSize:sizeof(panelHidden)];
+        AXTeardownLog(@"panel setHidden:YES ret=0x%llx panelWin=0x%llx",
+                      (unsigned long long)panelRet, (unsigned long long)self.axPanelWindow);
+    } else {
+        AXTeardownLog(@"panel setHidden:SKIP (panelWin=0x%llx)", (unsigned long long)self.axPanelWindow);
+    }
+    self.axPanelWindow = 0;
+    self.axPanelRootLayer = 0;
+    self.axPanelInstalled = NO;
+    self.axPanelVisible = NO;
+
+    AXTeardownLog(@"clear state: BEFORE remoteBubbleView=0x%llx remoteWindowAddress=0x%llx",
+                  (unsigned long long)self.remoteBubbleView, (unsigned long long)self.remoteWindowAddress);
+    self.remoteBubbleView = 0;
+    self.remoteWindowAddress = 0;
+    self.axBallDecorRoot = 0;
+    self.axBallDecorated = NO;
+    AXTeardownLog(@"clear state: AFTER remoteBubbleView=0x%llx remoteWindowAddress=0x%llx",
+                  (unsigned long long)self.remoteBubbleView, (unsigned long long)self.remoteWindowAddress);
+    AXTeardownLog(@"HID stop: BEFORE");
+    [[AXHIDTouchManager sharedManager] stop];
+    AXTeardownLog(@"HID stop: AFTER");
+    AXTeardownLog(@"call teardownRemoteCall: BEFORE");
+    [self teardownRemoteCall];
+    AXTeardownLog(@"call teardownRemoteCall: AFTER");
+    AXStepLog(@"REMOVE+TEARDOWN done");
+    AXTeardownLog(@"removeCrossAppOverlayAndTeardown EXIT");
 }
 
 - (BOOL)installCrossAppOverlayViaSyscallChainWithWindowLevel:(double)windowLevel error:(NSError **)error {
@@ -762,6 +1415,8 @@ static void AXStepLog(NSString *fmt, ...) {
         remote_msg(proc, self.remoteBubbleView, selPerform, selRemove, 0, 1, 0);
         self.remoteBubbleView = 0;
         self.remoteWindowAddress = 0;
+        self.axBallDecorRoot = 0;
+        self.axBallDecorated = NO;
         return YES;
     }
     if (self.remoteWindowAddress == 0) {

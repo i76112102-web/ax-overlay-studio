@@ -1,18 +1,18 @@
-#import "AXOverlayHandler.h"
+#import "VantaHandler.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <syslog.h>
 #import <unistd.h>
 #import <dispatch/dispatch.h>
 
-static char kAXBallTargetKey;
+static char kVantaBallTargetKey;
 
 __attribute__((constructor))
 static void axh_constructor(void) {
     syslog(LOG_NOTICE, "[AXHDL] constructor pid=%d", getpid());
 }
 
-void AXHandlerProbe(uint64_t value) {
+void VantaHandlerProbe(uint64_t value) {
     syslog(LOG_NOTICE, "[AXHDL] probe value=0x%llx", (unsigned long long)value);
 }
 
@@ -36,7 +36,7 @@ void AXHandlerProbe(uint64_t value) {
 
 @end
 
-void AXHandlerAttach(uint64_t winAddr) {
+void VantaHandlerAttach(uint64_t winAddr) {
     // 所有 ObjC 调用派发到 SpringBoard 主线程；trojan 线程只做纯 C 的 dispatch_async。
     dispatch_async(dispatch_get_main_queue(), ^{
         UIView *win = (__bridge UIView *)(void *)(uintptr_t)winAddr;
@@ -46,7 +46,7 @@ void AXHandlerAttach(uint64_t winAddr) {
         }
         AXBallPanTarget *target = [[AXBallPanTarget alloc] init];
         target.ball = win;
-        objc_setAssociatedObject(win, &kAXBallTargetKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(win, &kVantaBallTargetKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:target action:@selector(handlePan:)];
         [win addGestureRecognizer:pan];
         win.userInteractionEnabled = YES;

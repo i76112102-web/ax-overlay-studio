@@ -13,7 +13,7 @@ def main() -> int:
     with open(src, "rb") as f:
         profile = plistlib.load(f)
     profile_name = profile.get("Name", "")
-    bundle_id = os.environ.get("BUNDLE_ID", "com.yourteam.axoverlay")
+    bundle_id = os.environ.get("BUNDLE_ID", "com.yourteam.vantahud")
     team_id = os.environ.get("TEAM_ID", "")
     if not team_id:
         entitlements = profile.get("Entitlements", {}) or {}

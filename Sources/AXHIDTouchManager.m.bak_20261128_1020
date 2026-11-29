@@ -1,0 +1,310 @@
+#import "AXHIDTouchManager.h"
+#import <dlfcn.h>
+#import <syslog.h>
+#import <dispatch/dispatch.h>
+#import <unistd.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <math.h>
+
+#pragma mark - 函数指针（签名来自 _re/AX_HID_SIGNATURE_FINDINGS.md 静态反汇编）
+
+// register 单参数：只传 callback。callback 第4参数(x3)=event。
+typedef void (*AXHIDRegisterFn)(void *callback);
+typedef CGPoint (*AXHIDGetPointFn)(void *event, void *path);
+typedef int (*AXIOHIDGetTypeFn)(void *event);
+// IOHIDEventGetIntegerValue 读取 digitizer event mask（公开 API，非裸解引用）
+typedef int (*AXIOHIDGetIntegerFn)(void *event, int field);
+
+#pragma mark - 常量
+
+static const CGFloat kAXBallRadius      = 45.0;
+static const CGFloat kAXDragThreshold   = 8.0;
+static const CFTimeInterval kAXTapMaxDuration = 0.6;
+static const NSTimeInterval kAXTouchTimeout   = 0.35;
+static const NSTimeInterval kAXMoveLogInterval = 0.10;
+static const NSTimeInterval kAXMoveDispatchInterval = 1.0/60.0;
+
+// P0-01: IOHIDEventFieldDigitizerEventMask；待真机确认，读回恒 0 时回退坐标流判定。
+static const int kAXDigitizerEventMaskField = (0xB << 16) | 1;
+static const int kAXDigitizerEventTouchBit = 0x2; // kIOHIDDigitizerEventTouch
+
+#pragma mark - 状态机
+
+typedef NS_ENUM(NSInteger, AXHIDTouchPhase) {
+    AXHIDTouchPhaseIdle = 0,
+    AXHIDTouchPhasePressed,
+    AXHIDTouchPhaseDragging
+};
+
+#pragma mark - 全局状态
+
+// P1-02: 触摸状态只在 sTouchQueue 串行读写
+static dispatch_queue_t sTouchQueue = nil;
+// P1-03: 异步日志队列
+static dispatch_queue_t sLogQueue = nil;
+static NSFileHandle *sLogHandle = nil;
+
+static AXHIDRegisterFn sRegister = NULL;
+static AXHIDGetPointFn sGetPoint = NULL;
+static AXIOHIDGetTypeFn sGetType = NULL;
+static AXIOHIDGetIntegerFn sGetInteger = NULL;
+
+static AXHIDTouchManager *sManager = nil;
+static BOOL sActive = NO; // 仅 sTouchQueue 访问；stop 后丢弃排队任务
+
+static AXHIDTouchPhase sPhase = AXHIDTouchPhaseIdle;
+static CGPoint sDownPoint = {0,0};
+static CGPoint sDownCenter = {0,0};
+static CGPoint sDragOffset = {0,0};
+static CFAbsoluteTime sDownTime = 0;
+static CGFloat sMaxMove = 0;
+static CFAbsoluteTime sLastCoordinateTime = 0;
+static CFAbsoluteTime sLastMoveLog = 0;
+static CFAbsoluteTime sLastMoveDispatch = 0;
+static BOOL sPhaseReadAvailable = NO;
+
+static int sEntryBudget = 40;
+static int sErrorBudget = 12;
+
+#pragma mark - 日志（P1-03：异步 + 限频）
+
+static void AXHIDLogAsync(NSString *line) {
+    syslog(LOG_NOTICE, "[AXHID] %s", line.UTF8String);
+    if (!sLogQueue) return;
+    NSString *stamped = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], line];
+    dispatch_async(sLogQueue, ^{
+        if (!sLogHandle) return;
+        @try {
+            [sLogHandle seekToEndOfFile];
+            [sLogHandle writeData:[stamped dataUsingEncoding:NSUTF8StringEncoding]];
+        } @catch (__unused NSException *e) {
+        }
+    });
+}
+
+#pragma mark - 状态机复位（P0-02）
+
+// 必须在 sTouchQueue 中调用
+static void AXHIDResetTouch(void) {
+    sPhase = AXHIDTouchPhaseIdle;
+    sDownTime = 0;
+    sMaxMove = 0;
+    sLastCoordinateTime = 0;
+    sDragOffset = CGPointMake(0, 0);
+}
+
+// 必须在 sTouchQueue 中调用。判定点击并回调 tapHandler（P0-03）
+static void AXHIDFinishTouch(CGPoint endPoint) {
+    CFTimeInterval duration = CFAbsoluteTimeGetCurrent() - sDownTime;
+    CGFloat dist = hypot(endPoint.x - sDownPoint.x, endPoint.y - sDownPoint.y);
+    BOOL wasDragging = (sPhase == AXHIDTouchPhaseDragging);
+    BOOL isTap = !wasDragging && isfinite(dist) && dist < kAXDragThreshold && duration <= kAXTapMaxDuration;
+
+    void (^tap)(void) = sManager.tapHandler;
+    if (isTap && tap) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (sActive && tap) tap();
+        });
+    }
+    AXHIDLogAsync([NSString stringWithFormat:@"UP phase=%d dur=%.3f dist=%.1f tap=%d",
+                   (int)sPhase, duration, dist, isTap]);
+    AXHIDResetTouch();
+}
+
+#pragma mark - HID callback
+
+// path 只取 callback 直接参数候选，不做未知地址 +0x10 解引用（P0-01）。
+// 取不到有效坐标绝不移动球。
+static void axhid_callback(void *a0, void *a1, void *a2, void *a3, void *a4, void *a5) {
+    void *p0 = a0, *p1 = a1, *p2 = a2, *event = a3;
+
+    dispatch_async(sTouchQueue, ^{
+        if (!sActive || !sManager) return; // P1-01: stop 后丢弃排队任务
+
+        if (sEntryBudget > 0) {
+            sEntryBudget--;
+            AXHIDLogAsync([NSString stringWithFormat:@"ENTRY a0=%p a1=%p a2=%p event=%p", p0, p1, p2, event]);
+        }
+        if (!sGetPoint || !event) return;
+        if (sGetType && sGetType(event) != 0xb) return; // kIOHIDEventTypeDigitizer
+
+        // P0-01: 读 digitizer event mask 判断接触/抬起（公开 API）
+        BOOL contact = YES;
+        if (sGetInteger) {
+            int mask = sGetInteger(event, kAXDigitizerEventMaskField);
+            if (mask != 0) {
+                sPhaseReadAvailable = YES;
+                contact = (mask & kAXDigitizerEventTouchBit) != 0;
+            }
+        }
+
+        // P0-01: path 只取直接参数候选，失败即放弃
+        void *pathCandidates[3] = { p0, p1, p2 };
+        CGPoint chosen = {NAN, NAN};
+        BOOL gotPoint = NO;
+        for (int i = 0; i < 3; i++) {
+            if (!pathCandidates[i]) continue;
+            CGPoint cand = sGetPoint(event, pathCandidates[i]);
+            if (isfinite(cand.x) && isfinite(cand.y) &&
+                cand.x >= 0 && cand.y >= 0 && cand.x <= 3000 && cand.y <= 3000) {
+                chosen = cand;
+                gotPoint = YES;
+                break;
+            }
+        }
+
+        if (!gotPoint) {
+            if (sPhase != AXHIDTouchPhaseIdle) AXHIDFinishTouch(chosen);
+            if (sErrorBudget > 0 && sPhase == AXHIDTouchPhaseIdle) {
+                sErrorBudget--;
+                AXHIDLogAsync(@"GETPOINT failed: no valid path candidate");
+            }
+            return;
+        }
+
+        sLastCoordinateTime = CFAbsoluteTimeGetCurrent();
+
+        if (!contact && sPhase != AXHIDTouchPhaseIdle) {
+            AXHIDFinishTouch(chosen);
+            return;
+        }
+
+        CGPoint center = sManager.centerProvider ? sManager.centerProvider() : CGPointMake(-1000, -1000);
+
+        if (sPhase == AXHIDTouchPhaseIdle) {
+            CGFloat dx = chosen.x - center.x;
+            CGFloat dy = chosen.y - center.y;
+            if (dx*dx + dy*dy > kAXBallRadius * kAXBallRadius) return;
+
+            sPhase = AXHIDTouchPhasePressed;
+            sDownPoint = chosen;
+            sDownCenter = center;
+            sDownTime = CFAbsoluteTimeGetCurrent();
+            sMaxMove = 0;
+            sDragOffset = CGPointMake(center.x - chosen.x, center.y - chosen.y);
+            AXHIDLogAsync([NSString stringWithFormat:@"DOWN center=(%.1f,%.1f) pt=(%.1f,%.1f)",
+                           center.x, center.y, chosen.x, chosen.y]);
+            return;
+        }
+
+        CGFloat move = hypot(chosen.x - sDownPoint.x, chosen.y - sDownPoint.y);
+        if (move > sMaxMove) sMaxMove = move;
+        if (sPhase == AXHIDTouchPhasePressed && sMaxMove >= kAXDragThreshold) {
+            sPhase = AXHIDTouchPhaseDragging;
+            AXHIDLogAsync([NSString stringWithFormat:@"DRAG begin maxMove=%.1f", sMaxMove]);
+        }
+
+        if (sPhase == AXHIDTouchPhaseDragging) {
+            CGPoint target = CGPointMake(chosen.x + sDragOffset.x, chosen.y + sDragOffset.y);
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (now - sLastMoveDispatch >= kAXMoveDispatchInterval) {
+                sLastMoveDispatch = now;
+                void (^moveBlock)(CGPoint) = sManager.moveHandler;
+                if (moveBlock) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (sActive && moveBlock) moveBlock(target);
+                    });
+                }
+            }
+            if (now - sLastMoveLog >= kAXMoveLogInterval) {
+                sLastMoveLog = now;
+                AXHIDLogAsync([NSString stringWithFormat:@"MOVE target=(%.1f,%.1f)", target.x, target.y]);
+            }
+        }
+
+        // P0-02: 超时复位（mask 不可用时的兜底 UP 判定）
+        if (!sPhaseReadAvailable && sPhase != AXHIDTouchPhaseIdle &&
+            CFAbsoluteTimeGetCurrent() - sLastCoordinateTime > kAXTouchTimeout) {
+            AXHIDFinishTouch(chosen);
+        }
+    });
+}
+
+#pragma mark - AXHIDTouchManager
+
+@interface AXHIDTouchManager ()
+@property (nonatomic, copy) CGPoint (^centerProvider)(void);
+@property (nonatomic, copy) void (^moveHandler)(CGPoint);
+@property (nonatomic, copy) void (^tapHandler)(void);
+@property (nonatomic, readwrite) BOOL running;
+@end
+
+@implementation AXHIDTouchManager
+
++ (instancetype)sharedManager {
+    static dispatch_once_t once;
+    static AXHIDTouchManager *m = nil;
+    dispatch_once(&once, ^{
+        m = [[AXHIDTouchManager alloc] init];
+    });
+    return m;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        static dispatch_once_t qOnce;
+        dispatch_once(&qOnce, ^{
+            sTouchQueue = dispatch_queue_create("com.axoverlay.hid.touch", DISPATCH_QUEUE_SERIAL);
+            sLogQueue = dispatch_queue_create("com.axoverlay.hid.log", DISPATCH_QUEUE_SERIAL);
+            NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *path = [doc stringByAppendingPathComponent:@"axhid.log"];
+            [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+            sLogHandle = [NSFileHandle fileHandleForWritingAtPath:path];
+        });
+    }
+    return self;
+}
+
+- (BOOL)startWithCenterProvider:(CGPoint (^)(void))centerProvider
+                    moveHandler:(void (^)(CGPoint))moveHandler
+                     tapHandler:(void (^)(void))tapHandler {
+    if (self.running) return YES;
+
+    void *bbs = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
+    if (bbs == NULL) {
+        AXHIDLogAsync([NSString stringWithFormat:@"dlopen BBS failed: %s", dlerror()]);
+        return NO;
+    }
+    sRegister = (AXHIDRegisterFn)dlsym(bbs, "BKSHIDEventRegisterEventCallback");
+    sGetPoint = (AXHIDGetPointFn)dlsym(bbs, "BKSHIDEventGetHitTestPointFromDigitizerEventForPathEvent");
+    sGetType  = (AXIOHIDGetTypeFn)dlsym(RTLD_DEFAULT, "IOHIDEventGetType");
+    sGetInteger = (AXIOHIDGetIntegerFn)dlsym(RTLD_DEFAULT, "IOHIDEventGetIntegerValue");
+    if (sRegister == NULL || sGetPoint == NULL) {
+        AXHIDLogAsync([NSString stringWithFormat:@"dlsym failed reg=%p getpoint=%p gettype=%p getint=%p err=%s",
+                       sRegister, sGetPoint, sGetType, sGetInteger, dlerror()]);
+        return NO;
+    }
+
+    self.centerProvider = centerProvider;
+    self.moveHandler = moveHandler;
+    self.tapHandler = tapHandler;
+
+    dispatch_sync(sTouchQueue, ^{
+        AXHIDResetTouch();
+        sManager = self;
+        sActive = YES;
+        sEntryBudget = 40;
+        sErrorBudget = 12;
+        sPhaseReadAvailable = NO;
+    });
+
+    sRegister((void *)axhid_callback);
+    self.running = YES;
+    AXHIDLogAsync([NSString stringWithFormat:@"started reg=%p getpoint=%p gettype=%p getint=%p",
+                   sRegister, sGetPoint, sGetType, sGetInteger]);
+    return YES;
+}
+
+- (void)stop {
+    // P1-01: BKSHIDEventRegisterEventCallback 无 unregister，running=NO 仅为逻辑停止。
+    dispatch_sync(sTouchQueue, ^{
+        sActive = NO;
+        AXHIDResetTouch();
+        sManager = nil;
+    });
+    self.running = NO;
+    AXHIDLogAsync(@"stopped (logical only; BKSHIDEventRegisterEventCallback has no unregister)");
+}
+
+@end
