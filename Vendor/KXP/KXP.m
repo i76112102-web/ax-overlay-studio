@@ -51,7 +51,12 @@ extern bool     gIsA18Above;
 
 #define KXP_KERNEL_TEXT_STATIC_BASE 0xfffffff007004000ULL
 #define KXP_MH_MAGIC64              0x100000cfeedfacfULL
-#define KXP_IPC_PORT_HDR_COPY       0x100
+/* sizeof(struct ipc_port) on 18.x = 144 (0x90) — the "ipc ports" zalloc zone
+ * element size reported by panic-full-2026-11-30-050013 (zone bound checks).
+ * Copying 0x100 bytes over a live port object clobbered the neighbouring
+ * objects; teardown then freed a pointer that was no longer the start of an
+ * allocation and panicked. Copy exactly one object. */
+#define KXP_IPC_PORT_HDR_COPY       0x90
 
 /* ---- module state ---- */
 static bool     g_bootstrapped = false;
