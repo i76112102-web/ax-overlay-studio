@@ -28,6 +28,8 @@ extern int proc_name(int pid, void *buffer, int buffersize);
 
 // arm64e 去 PAC：shared cache 符号在本地/远程同址，去掉签名位后可直接写入远程机器码。
 extern uint64_t nativestrip(uint64_t address);
+// arm64e 加 PAC：按目标进程（SpringBoard）的 A-key 给 callback 指针签名。
+extern uint64_t remotepac(uint64_t remotethread, uint64_t address, uint64_t modifier);
 
 // 用户态 pid 枚举诊断（显示在状态栏）
 char g_axp_pid_diag[256] = {0};
@@ -850,9 +852,24 @@ static void AXStepLog(NSString *fmt, ...) {
         return NO;
     }
 
-    // ---- 4) 注册 callback（裸函数指针；PAC 由 BKSHID 内部处理，历史实证）----
-    RemoteArbCallWithTimeout(15, proc, (void *)fRegister, codeAddr);
-    AXStepLog(@"SBCB REGISTER called cb=%llx reg=%llx", (unsigned long long)codeAddr, (unsigned long long)fRegister);
+    // ---- 4) 注册 callback（按 SpringBoard 的 PAC A-key 签名）----
+    // step42 崩溃报告 SpringBoard-2026-11-29-193606.ips 铁证：
+    //   EXC_BAD_ACCESS KERN_PROTECTION_FAILURE at callback 入口 0x706e5d000
+    //   faulting frame = 注入的 callback，触发线程 UIEventFetcher threadMain。
+    // 裸地址注册后，SpringBoard 通过 braa 调用 callback 时 PAC 校验失败。
+    // AX_ENTRY_LANDING_PLAN.md:99：callback 指针必须 remotepac(SB thread, addr, 0)。
+    uint64_t signedCB = codeAddr;
+    uint64_t signThread = proc.trojanThreadAddr;   // SpringBoard 内的线程，含 SB 的 PAC key
+    if (signThread) {
+        signedCB = remotepac(signThread, codeAddr, 0);
+        AXStepLog(@"SBCB PAC signed cb=%llx -> %llx (thread=%llx)",
+                  (unsigned long long)codeAddr, (unsigned long long)signedCB,
+                  (unsigned long long)signThread);
+    } else {
+        AXStepLog(@"SBCB PAC WARN no sign thread, use raw cb=%llx", (unsigned long long)codeAddr);
+    }
+    RemoteArbCallWithTimeout(15, proc, (void *)fRegister, signedCB);
+    AXStepLog(@"SBCB REGISTER called cb=%llx reg=%llx", (unsigned long long)signedCB, (unsigned long long)fRegister);
 
     self.sbcbRemoteCode = codeAddr;
     self.sbcbRemoteBuffer = bufferAddr;
