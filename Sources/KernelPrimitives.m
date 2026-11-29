@@ -98,10 +98,17 @@ static BOOL KPFileExists(NSString *path) {
     return path.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:path];
 }
 
+/// 与 vendor 的 kcpath() 同一个位置（Documents/kernelcache），但那个符号没有导出到
+/// offsets.h，这里自己算，避免依赖未声明的函数。
+static NSString *KPKernelcachePath(void) {
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    return docs.length ? [docs stringByAppendingPathComponent:@"kernelcache"] : nil;
+}
+
 /// xpf 需要一个真实的 kernelcache。优先用 App 已缓存的，其次从本机 SSV 快照直接拷
 /// （此时已 root + 逃逸沙盒），最后才联网抓取。
 static NSString *KPEnsureKernelcache(void) {
-    NSString *dst = kcpath();
+    NSString *dst = KPKernelcachePath();
     if (dst.length == 0) {
         return nil;
     }
