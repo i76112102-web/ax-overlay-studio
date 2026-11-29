@@ -1,9 +1,12 @@
-chore: harden api_push.py (git blob source + mode/tree divergence guard)
+feat(kernel): task port factory, tfp0, root, AMFI and KASLR switches
 
-The first push uploaded disk bytes for 48 files, which set mode 100755 on everything
-(Windows os.access) and pushed CRLF content for 9 files, so the remote tree stopped
-matching local history.
-
-Now: modes come from `git ls-tree`, content from `git cat-file blob`, and the tool refuses
-to run unless the remote tree matches HEAD~1 path-for-path (content + mode), with
-content/mode discrepancies normalized in the same commit.
+- KPTaskPort: 在内核 task 结构里定位 itk_self，借用一条 send right 给任意 task
+  造真 task port。不触碰 struct task 引用计数、不改端口类型，只重定向
+  ipc_entry.ie_object，并把 io_references / ip_srights 各补 1（退出时内核正好
+  各减一次）。两个偏移由一次 COPY_SEND 探测得出，不硬编码。
+- KernelPrimitives: tfp0（task_for_pid(0) 优先，端口工厂兜底）、任意 pid 的
+  task port、端口侧 kread/kwrite 与内核 vm_map 分配、root（ucred.posix_cred 归零
+  + getuid 现场验证）、AMFI（proc_enforce=0 / cs_enforcement_disable=1，逐项
+  read-back）、KASLR 确定性开关（launchd p_flag，设置验证后复原）。
+- 自检改为分段报告：tfp0 交叉校验、内核分配往返、SpringBoard task port 在其
+  vm_map 内分配并往返、提权、AMFI、ASLR set/restore。
