@@ -19,7 +19,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_error.h>
-#include <mach/mach_vm.h>
+#include <mach/vm_map.h>
 #include <mach/thread_act.h>
 #include <mach/arm/thread_status.h>
 #include <dlfcn.h>
@@ -29,6 +29,22 @@
 #include <unistd.h>
 
 #include "vendor/kexploit/offsets.h"
+
+/* iOS SDK ships <mach/mach_vm.h> as an "#error" stub; declare the mach_vm_*
+ * prototypes we use locally (same approach as KXP.m / KernelPrimitives.m). */
+extern kern_return_t mach_vm_allocate(vm_map_t target,
+                                      mach_vm_address_t *address,
+                                      mach_vm_size_t size,
+                                      int flags);
+extern kern_return_t mach_vm_write(vm_map_t target,
+                                   mach_vm_address_t address,
+                                   vm_offset_t data,
+                                   mach_msg_type_number_t dataCnt);
+extern kern_return_t mach_vm_protect(vm_map_t target,
+                                     mach_vm_address_t address,
+                                     mach_vm_size_t size,
+                                     boolean_t set_maximum,
+                                     vm_prot_t new_protection);
 
 /* --- remote layout (2 pages) ------------------------------------------- */
 #define REMOTE_SIZE      0x8000
@@ -220,9 +236,10 @@ int kxp_sb_inject_pid(pid_t pid, const char *dylib_path)
 
     arm_thread_state64_t st;
     memset(&st, 0, sizeof(st));
-    st.__pc = (uint64_t)(base + OFF_STUB);
-    st.__sp = (uint64_t)(base + OFF_STACK_TOP) & ~0xFULL;
-    st.__lr = 0;
+    /* iOS 18.x SDK renamed the frame pointers to opaque pointers. */
+    st.__opaque_pc = (void *)(uintptr_t)(base + OFF_STUB);
+    st.__opaque_sp = (void *)(uintptr_t)((base + OFF_STACK_TOP) & ~0xFULL);
+    st.__opaque_lr = (void *)(uintptr_t)0;
     st.__cpsr = 0;
 
     thread_act_t thr = MACH_PORT_NULL;

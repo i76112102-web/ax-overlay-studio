@@ -14,7 +14,18 @@
 #include <semaphore.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
-#include <mach/mach_vm.h>   /* mach_vm_read_overwrite / mach_vm_write */
+/* iOS SDK ships <mach/mach_vm.h> as an "#error" stub and does not declare the
+ * mach_vm_* prototypes. Declare the two we use locally (same approach as
+ * KernelPrimitives.m / KPTaskPort.m). */
+extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
+                                            mach_vm_address_t address,
+                                            mach_vm_size_t size,
+                                            mach_vm_address_t data,
+                                            mach_vm_size_t *outsize);
+extern kern_return_t mach_vm_write(vm_map_t target_task,
+                                   mach_vm_address_t address,
+                                   vm_offset_t data,
+                                   mach_msg_type_number_t dataCnt);
 
 #include "KXP.h"
 
