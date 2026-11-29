@@ -811,6 +811,11 @@ static void AXStepLog(NSString *fmt, ...) {
         if (error) *error = CrossAppError(CrossAppErrorHIDCallbackFailed, @"SBCB: mmap 失败");
         return NO;
     }
+    // step42 根因修复：RemoteCall 初始化 trojanMem 时是 mmap 后立刻 memset 触发页驻留，
+    // 之后 remote_write 才能通过 vmmapremotepage 找到 vm object。新匿名页若不先写脏一次，
+    // vmmapfindentry 查不到对应 vm object -> "写 buffer 失败"。这里补上远程 memset。
+    RemoteArbCallWithTimeout(100, proc, memset, rwx, (uint64_t)0, (uint64_t)16384);
+    AXStepLog(@"SBCB memset page done rwx=%llx", (unsigned long long)rwx);
     uint64_t bufferAddr = rwx;              // buffer 在页首
     uint64_t codeAddr = rwx + 0x1000;       // 代码在 +0x1000，隔离
 
