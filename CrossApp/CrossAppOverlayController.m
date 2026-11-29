@@ -753,21 +753,34 @@ static void AXStepLog(NSString *fmt, ...) {
         return NO;
     }
 
-    // ---- 1) 远程解析 5 个 C 函数符号 + 注册函数 ----
-    // BKSHID* 属 dyld shared cache (lib12)，跨进程同址；SpringBoard 内直接 dlsym(RTLD_DEFAULT)。
+    // ---- 1) 在 SpringBoard 内加载承载这些 C 符号的系统镜像 ----
+    // 根因修复：此前用本地 dlsym(RTLD_DEFAULT,"dlsym"/"dlopen"/"mmap") 动态取址，
+    // arm64e 上取回的是带 PAC 的函数指针，nativestrip 后跨进程跳转在入口 faulted，
+    // 表现为 6 个符号全 0。改为与窗口链一致的编译期符号引用（shared cache 跨进程同址）。
+    const char *bbsPath = "/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices";
+    uint64_t bbsPathMem = remote_alloc_str(proc, bbsPath);
+    uint64_t hBBS = RemoteArbCallWithTimeout(15, proc, dlopen, bbsPathMem, (uint64_t)RTLD_LAZY);
+    const char *iokitPath = "/System/Library/Frameworks/IOKit.framework/IOKit";
+    uint64_t iokitPathMem = remote_alloc_str(proc, iokitPath);
+    uint64_t hIOKit = RemoteArbCallWithTimeout(15, proc, dlopen, iokitPathMem, (uint64_t)RTLD_LAZY);
+    AXStepLog(@"SBCB dlopen bbs=%llx iokit=%llx (local dlsym=%llx dlopen=%llx)",
+              (unsigned long long)hBBS, (unsigned long long)hIOKit,
+              (unsigned long long)(uintptr_t)dlsym(RTLD_DEFAULT, "dlsym"),
+              (unsigned long long)(uintptr_t)dlsym(RTLD_DEFAULT, "dlopen"));
+
+    // ---- 2) 远程解析 5 个 C 函数符号 + 注册函数（编译期符号引用）----
     uint64_t nGetType   = remote_alloc_str(proc, "IOHIDEventGetType");
     uint64_t nGetChild  = remote_alloc_str(proc, "IOHIDEventGetChildren");
     uint64_t nArrCount  = remote_alloc_str(proc, "CFArrayGetCount");
     uint64_t nArrGet    = remote_alloc_str(proc, "CFArrayGetValueAtIndex");
     uint64_t nGetFloat  = remote_alloc_str(proc, "IOHIDEventGetFloatValue");
     uint64_t nRegister  = remote_alloc_str(proc, "BKSHIDEventRegisterEventCallback");
-    void *dlsymFn = (void *)dlsym(RTLD_DEFAULT, "dlsym");
-    uint64_t fGetType  = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nGetType);
-    uint64_t fGetChild = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nGetChild);
-    uint64_t fArrCount = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nArrCount);
-    uint64_t fArrGet   = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nArrGet);
-    uint64_t fGetFloat = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nGetFloat);
-    uint64_t fRegister = RemoteArbCallWithTimeout(15, proc, dlsymFn, (uint64_t)0, nRegister);
+    uint64_t fGetType  = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nGetType);
+    uint64_t fGetChild = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nGetChild);
+    uint64_t fArrCount = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nArrCount);
+    uint64_t fArrGet   = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nArrGet);
+    uint64_t fGetFloat = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nGetFloat);
+    uint64_t fRegister = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nRegister);
     AXStepLog(@"SBCB symbols type=%llx child=%llx count=%llx get=%llx float=%llx reg=%llx",
               (unsigned long long)fGetType, (unsigned long long)fGetChild,
               (unsigned long long)fArrCount, (unsigned long long)fArrGet,
@@ -776,24 +789,14 @@ static void AXStepLog(NSString *fmt, ...) {
         if (error) *error = CrossAppError(CrossAppErrorHIDCallbackFailed, @"SBCB: 符号解析失败");
         return NO;
     }
-    // 按需补齐 BBS：某些符号 dlsym(RTLD_DEFAULT) 需要框架已加载。
-    const char *bbsPath = "/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices";
-    uint64_t bbsPathMem = remote_alloc_str(proc, bbsPath);
-    uint64_t dlopenFn = (uint64_t)dlsym(RTLD_DEFAULT, "dlopen");
-    RemoteArbCallWithTimeout(15, proc, (void *)dlopenFn, bbsPathMem, (uint64_t)RTLD_LAZY);
 
-    // ---- 2) 远程 RWX 页 + 共享 buffer（一页 16KB，前 0x100 放 buffer，后面放代码）----
-    void *mmapFn = (void *)dlsym(RTLD_DEFAULT, "mmap");
-    if (!mmapFn) {
-        if (error) *error = CrossAppError(CrossAppErrorHIDCallbackFailed, @"SBCB: mmap 符号缺失");
-        return NO;
-    }
-    uint64_t rwx = RemoteArbCallWithTimeout(100, proc, mmapFn, 0, (uint64_t)16384,
+    // ---- 3) 远程 RWX 页 + 共享 buffer（一页 16KB，前 0x100 放 buffer，后面放代码）----
+    uint64_t rwx = RemoteArbCallWithTimeout(100, proc, mmap, 0, (uint64_t)16384,
                     (uint64_t)(VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE),
                     (uint64_t)(MAP_PRIVATE | MAP_ANON), (uint64_t)-1, (uint64_t)0);
     if (!rwx || rwx == UINT64_MAX) {
         // 退回 RW 页（无 execute）：callback 会被 PAC/页保护拦，记录后放弃。
-        rwx = RemoteArbCallWithTimeout(100, proc, mmapFn, 0, (uint64_t)16384,
+        rwx = RemoteArbCallWithTimeout(100, proc, mmap, 0, (uint64_t)16384,
                     (uint64_t)(VM_PROT_READ | VM_PROT_WRITE),
                     (uint64_t)(MAP_PRIVATE | MAP_ANON), (uint64_t)-1, (uint64_t)0);
         AXStepLog(@"SBCB RWX denied, fallback RW page=%llx", (unsigned long long)rwx);
