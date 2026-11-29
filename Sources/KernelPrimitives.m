@@ -14,9 +14,10 @@
 
 #import <UIKit/UIKit.h>
 #import <mach/mach.h>
-// NOTE: <mach/mach_vm.h> is a stub on the iOS SDK (emits "#error mach_vm.h unsupported").
-// mach_vm_address_t / mach_vm_size_t and the mach_vm_* prototypes we need
-// (mach_vm_deallocate, ...) come from <mach/mach.h> on iOS.
+// NOTE: <mach/mach_vm.h> is a stub on the iOS SDK (emits "#error mach_vm.h unsupported")
+// and <mach/mach.h> does not export the mach_vm_* prototypes either, so declare the one
+// we use locally - same approach as TaskRop/vm.m and TaskRop/RemoteCall.m.
+extern kern_return_t mach_vm_deallocate(task_t task, mach_vm_address_t address, mach_vm_size_t size);
 #import <syslog.h>
 #import <stdlib.h>
 #import <stdarg.h>

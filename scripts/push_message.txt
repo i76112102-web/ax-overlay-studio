@@ -1,8 +1,8 @@
-fix: drop <mach/mach_vm.h> on iOS SDK (stub #errors out)
+fix: declare mach_vm_deallocate locally (iOS SDK exports no mach_vm_* prototypes)
 
-Build failed at KernelPrimitives.m:314 with "mach_vm.h unsupported" plus an
-implicit declaration of mach_vm_deallocate. iOS SDK ships <mach/mach_vm.h> as a
-stub that #errors; the mach_vm_* prototypes and mach_vm_*_t types we need are
-already provided by <mach/mach.h> (same include set TaskRop/vm.m compiles with).
+Second CI attempt still failed at KernelPrimitives.m:316 with an implicit declaration
+of mach_vm_deallocate: on iOS, <mach/mach.h> declares vm_* but not mach_vm_*, and
+<mach/mach_vm.h> is an #error stub.
 
-No behavior change - only the include set of the new kernel base layer.
+TaskRop already solved this by declaring the prototype at file scope; do the same here
+instead of relying on a SDK header.
