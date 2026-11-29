@@ -19,6 +19,8 @@
 // we use locally - same approach as TaskRop/vm.m and TaskRop/RemoteCall.m.
 extern kern_return_t mach_vm_deallocate(task_t task, mach_vm_address_t address, mach_vm_size_t size);
 #import <syslog.h>
+#import <sys/mman.h>
+#import <errno.h>
 #import <stdlib.h>
 #import <stdarg.h>
 #import <string.h>
@@ -480,16 +482,48 @@ static void KPAppend(NSMutableArray<NSString *> *log, NSString *fmt, ...) {
                      sbPid, sbProc, sbTask, sbVmMap);
 
             uint64_t mappedSize = 0;
-            uint64_t local = [self mapRemotePageForPID:sbPid address:sbProc size:&mappedSize error:NULL];
+            NSError *mapErr = nil;
+            // NOTE: sbProc is a KERNEL heap address, not a user mapping inside SpringBoard's
+            // vm_map - vmmapremotepage() only resolves USER pages of the target map, so feeding
+            // it sbProc is meaningless. The real end-to-end check uses our own known user page.
+            uint64_t local = [self mapRemotePageForPID:sbPid address:sbProc size:&mappedSize error:&mapErr];
+            KPAppend(log, @"sb_kaddr_map=%@ (expected FAIL: kernel addr not in user vm_map)",
+                     local ? @"unexpected-OK" : @"FAIL");
             if (local) {
-                uint32_t head = *(uint32_t *)(uintptr_t)local;
-                KPAppend(log, @"sb_proc_page=0x%llx size=0x%llx head=0x%08x", local, mappedSize, head);
                 [self unmapRemotePage:local];
-            } else {
-                KPAppend(log, @"sb_proc_page=FAIL");
             }
         } else {
             KPAppend(log, @"springboard=NOT_FOUND");
+        }
+
+        // 端到端跨进程映射验证：本进程 mmap 一页并写入特征值，
+        // 再经 vmmapremotepage 反射回来逐字节比对
+        {
+            size_t pg = 0x4000;
+            void *buf = mmap(NULL, pg, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (buf == MAP_FAILED) {
+                KPAppend(log, @"selfmap=MMAP_FAIL errno=%d", errno);
+            } else {
+                const char *sig = "AXQ-PROBE-0xDEADBEEF";
+                memset(buf, 0, pg);
+                memcpy(buf, sig, strlen(sig) + 1);
+                uint64_t outSz = 0;
+                NSError *err = nil;
+                uint64_t mlocal = [self mapRemotePageForPID:getpid()
+                                                    address:(uint64_t)(uintptr_t)buf
+                                                       size:&outSz
+                                                      error:&err];
+                if (mlocal) {
+                    int cmp = memcmp((const void *)(uintptr_t)mlocal, buf, strlen(sig) + 1);
+                    KPAppend(log, @"selfmap=OK local=0x%llx size=0x%llx match=%d sig=%.22s",
+                             mlocal, outSz, cmp == 0, (const char *)(uintptr_t)mlocal);
+                    [self unmapRemotePage:mlocal];
+                } else {
+                    KPAppend(log, @"selfmap=FAIL %@", err.localizedDescription ?: @"?");
+                }
+                munmap(buf, pg);
+            }
         }
 
         // KASLR

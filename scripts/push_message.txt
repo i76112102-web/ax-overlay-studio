@@ -1,12 +1,8 @@
-fix: allproc walk truncated at 2 entries (proc_next_offset sentinel bug)
+test: fix self-test probe (kernel address is not a user mapping) + add self-map roundtrip
 
-kbase_selftest on device showed boot=OK, kernel_base verified (MH_MAGIC_64 read back at
-0xfffffff03b610000, slide 0x3460c000), but proc_count=2 and springboard=NOT_FOUND.
+sb_proc_page=FAIL was a bad test, not a broken primitive: it asked vmmapremotepage() for a
+KERNEL heap address, but vmmapremotepage() resolves USER pages inside the target vm_map.
 
-Root cause: proc_next_offset() used `off_proc_p_list_le_next ? off : FALLBACK`. That
-offset is legitimately 0x0 on every supported kernel (list_entry is the first member of
-struct proc), so the check treated a valid 0 as "unset" and returned the fallback,
-truncating the walk after two entries.
-
-Use kernel_base as the "offsets are live" probe instead, and dump the first 8 entries in
-the self-test so the walk is verifiable from the log.
+Replace it with a real end-to-end check: mmap a page in this process, write a signature,
+reflect it through vmmapremotepage(our vm_map, our user address) and memcmp. The old
+kernel-address probe stays as an explicitly expected-FAIL sanity line.
