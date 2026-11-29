@@ -9,6 +9,12 @@
 //      kxp                      # safe stages only
 //      kxp --pid 244            # + cross-process read demo on pid
 //      kxp --danger             # + kcall gadget probe (panic risk)
+//      kxp --survive            # stop after sandbox escape and hold the task
+//                               #   alive (post-SBX survival probe)
+//      kxp --sbx-exit           # stop after sandbox escape and return
+//                               #   (exit/teardown probe)
+//      kxp --no-sbx             # stop before sandbox escape and return
+//                               #   (control: exit without SBX writes)
 //
 
 #import <Foundation/Foundation.h>
@@ -89,10 +95,16 @@ static void stage_flush(void) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         bool danger = false;
+        bool survive = false;
+        bool sbx_exit = false;
+        bool no_sbx = false;
         pid_t demo_pid = -1;
         const char *hud_path = NULL;
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--danger")) danger = true;
+            else if (!strcmp(argv[i], "--survive")) survive = true;
+            else if (!strcmp(argv[i], "--sbx-exit")) sbx_exit = true;
+            else if (!strcmp(argv[i], "--no-sbx")) no_sbx = true;
             else if (!strcmp(argv[i], "--pid") && i + 1 < argc) demo_pid = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--hud") && i + 1 < argc) hud_path = argv[++i];
         }
@@ -129,6 +141,12 @@ int main(int argc, char **argv) {
             stage_note("proc=0x%llx pid=%d", self, kxp_proc_pid(self));
         }
 
+        if (no_sbx) {
+            fprintf(stderr, "[KXP] no-sbx: control exit after proc_self\n");
+            fflush(stderr);
+            return 0;
+        }
+
         /* ---- 3. sandbox escape — THE FOUNDATION (opa334 reference path) ----
          * Runs immediately after proc_self with NO filesystem I/O in between:
          * a disk write while the socket PCB is corrupted panics the kernel. */
@@ -138,6 +156,28 @@ int main(int argc, char **argv) {
             /* sandbox_escape() already self-verifies via /var/mobile/.sbx_test;
              * avoid an extra create/unlink in the fragile window */
             stage_note("verified inside sandbox_escape");
+        }
+
+        /* Survival probe: after SBX the only kernel state change is the SBX
+         * patch set. Anything that follows (file I/O, kwrite roundtrip, task
+         * port splice, process exit) is a separate variable. Hold the task
+         * alive with stderr-only heartbeats so the 0x20-byte zone-bound panic
+         * can be attributed to either the SBX writes themselves or to a
+         * later teardown path. */
+        if (survive) {
+            fprintf(stderr, "[KXP] HOLD: post-sbx hold start pid=%d\n", getpid());
+            fflush(stderr);
+            for (int t = 2;; t += 2) {
+                sleep(2);
+                fprintf(stderr, "[KXP] HOLD alive t=%ds\n", t);
+                fflush(stderr);
+            }
+        }
+
+        if (sbx_exit) {
+            fprintf(stderr, "[KXP] sbx-exit: returning immediately after SBX\n");
+            fflush(stderr);
+            return 0;
         }
 
         /* Filesystem I/O is safe now: persist progress before the riskier
