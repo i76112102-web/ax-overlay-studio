@@ -821,17 +821,13 @@ static void AXStepLog(NSString *fmt, ...) {
     uint64_t bufferAddr = rwx;              // buffer 在页首
     uint64_t codeAddr = rwx + 0x1000;       // 代码在 +0x1000，隔离
 
-    // ---- 3) patch 机器码字面量池：填入真实 buffer / 函数地址 ----
+    // ---- 3) patch 机器码字面量池 ----
+    // step44 零 blr 诊断版：callback 不调用任何系统函数，只需要 SHMEM 槽。
+    // 其余函数槽宏已置 0x0，若再 PATCH 会覆盖前几条指令，必须跳过。
     uint8_t code[kSBCBCodeLen];
     memcpy(code, kSBCBCode, kSBCBCodeLen);
     #define PATCH64(off, val) do { memcpy(code + (off), &(uint64_t){(val)}, 8); } while(0)
     PATCH64(SBCB_OFF_SHMEM,   bufferAddr);
-    PATCH64(SBCB_OFF_GETTYPE, fGetType);
-    PATCH64(SBCB_OFF_GETCHILD, fGetChild);
-    PATCH64(SBCB_OFF_ARRCOUNT, fArrCount);
-    PATCH64(SBCB_OFF_ARRGET,   fArrGet);
-    PATCH64(SBCB_OFF_GETFLOAT1, fGetFloat);
-    PATCH64(SBCB_OFF_GETFLOAT2, fGetFloat);
     #undef PATCH64
     // 先清 buffer 并置 enable=1
     uint8_t zero[0x100] = {0};
@@ -889,6 +885,13 @@ static void AXStepLog(NSString *fmt, ...) {
         if (![p remoteRead:self.sbcbRemoteBuffer to:buf size:0x60]) return;
         uint64_t *u = (uint64_t *)buf;
         uint64_t evCount = u[2];           // +0x10
+        // step44 心跳：每 500ms（~62 ticks）无条件打印一次 evCount，
+        // 与 callback 是否写过无关。ev=0 持续 => callback 未被调用；ev 增长 => 已调用。
+        static uint64_t sPollTick = 0;
+        if ((sPollTick++ % 62) == 0) {
+            AXStepLog(@"SBCB POLLHB ev=%llu contact=%llu", (unsigned long long)evCount,
+                      (unsigned long long)u[9]);
+        }
         if (evCount == self.sbcbLastSeq) return;   // 无新事件
         self.sbcbLastSeq = evCount;
         uint32_t type = *(uint32_t *)(buf + 0x0c);
