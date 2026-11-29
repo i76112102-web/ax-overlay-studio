@@ -8,12 +8,12 @@
 cd "E:\04_WorkBuddy\WorkBuddy_PoJie\ipa-破解\AX Pro Max_1.5.3.ipa\_re\github_repo"
 git init
 git add .
-git commit -m "AX Overlay Studio: GitHub Actions build"
+git commit -m "Vanta HUD: GitHub Actions build"
 git remote add origin https://github.com/<你的账号>/<你的仓库>.git
 git push -u origin main
 ```
 
-推送后进入 GitHub 仓库 → Actions → `Build AX Overlay Studio IPA` → Run workflow。
+推送后进入 GitHub 仓库 → Actions → `Build Vanta HUD IPA` → Run workflow。
 
 `build.yml` 同时绑定 `push` 到 main/master，每次推送都会触发。
 
@@ -24,7 +24,7 @@ git push -u origin main
 1. `brew install xcodegen` → `xcodegen generate`。
 2. `xcodebuild ... CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO clean build`。
 3. `scripts/make_unsigned_ipa.py` 把 `.app` 包成 unsigned IPA。
-4. Artifacts 下载 `AXOverlayStudio_unsigned`，解压得到 `AXOverlayStudio_unsigned.ipa`。
+4. Artifacts 下载 `VantaHUD_unsigned`，解压得到 `VantaHUD_unsigned.ipa`。
 
 下载后用爱思助手「应用 → 导入 IPA → 签名安装」重签。安装后到 设置 → 通用 → VPN与设备管理 信任企业证书。
 
@@ -45,7 +45,7 @@ git push -u origin main
 
 | Variable 名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `BUNDLE_ID` | `com.yourteam.axoverlay` | 必须与描述文件 App ID 一致（不要用它保留的 `com.apple.*`） |
+| `BUNDLE_ID` | `com.yourteam.vantahud` | 必须与描述文件 App ID 一致（不要用它保留的 `com.apple.*`） |
 
 四个 secret 齐全后，workflow 自动切到 signed：
 
@@ -53,7 +53,7 @@ git push -u origin main
 2. 解码 mobileprovision，装到 `$HOME/Library/MobileDevice/Provisioning Profiles`。
 3. `scripts/gen_export_options.py` 生成 `exportOptions.plist`（method=development）。
 4. `xcodebuild archive + exportArchive` 导出 development IPA。
-5. Artifacts 下载 `AXOverlayStudio_signed`。
+5. Artifacts 下载 `VantaHUD_signed`。
 
 ## 4. Bundle ID 注意事项
 

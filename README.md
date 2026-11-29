@@ -1,4 +1,4 @@
-# AX Overlay Studio
+# Vanta HUD
 
 基于 DarkSword / lara 内核底座的 iOS App 工程骨架，包含：
 
@@ -14,7 +14,7 @@
 ```bash
 brew install xcodegen
 xcodegen generate
-open AXOverlayStudio.xcodeproj
+open VantaHUD.xcodeproj
 ```
 
 ## 云端编译

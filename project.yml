@@ -1,4 +1,4 @@
-name: AXOverlayStudio
+name: VantaHUD
 
 options:
   bundleIdPrefix: com.yourteam
@@ -20,6 +20,7 @@ settingGroups:
     MODULES: YES
     ENABLE_BITCODE: NO
     ONLY_ACTIVE_ARCH: NO
+    ARCHS: arm64e
     GCC_NO_COMMON_BLOCKS: YES
     GCC_WARN_UNDECLARED_SELECTOR: YES
     ASSETCATALOG_COMPILER_APPICON_NAME: ""
@@ -49,7 +50,7 @@ settingGroups:
       - "-lz"
 
 targets:
-  AXOverlayStudio:
+  VantaHUD:
     type: application
     platform: iOS
     settings:
@@ -57,7 +58,7 @@ targets:
         - common
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(BUNDLE_ID)"
-        PRODUCT_NAME: AXOverlayStudio
+        PRODUCT_NAME: VantaHUD
         INFOPLIST_FILE: Info.plist
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: "1"
