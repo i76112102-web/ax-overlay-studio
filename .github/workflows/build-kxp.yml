@@ -1,0 +1,60 @@
+name: build-kxp
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - "Vendor/KXP/**"
+      - "scripts/build_kxp.sh"
+      - "scripts/make_kxp_ipa.py"
+      - ".github/workflows/build-kxp.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build KXP (DarkSword backend + harness IPA)
+        run: |
+          set -euo pipefail
+          bash scripts/build_kxp.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kxp-${{ github.run_number }}
+          path: |
+            build/kxp/*.ipa
+            build/kxp/kxp
+            build/kxp/*.dylib
+            build/kxp/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="kxp-${GITHUB_RUN_NUMBER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/kxp/*.ipa build/kxp/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" --title "$TAG" \
+              --notes "KXP DarkSword harness IPA (unsigned)" \
+              build/kxp/*.ipa build/kxp/SHA256SUMS.txt
+          fi
+          echo "release=$TAG"
