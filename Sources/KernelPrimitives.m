@@ -460,6 +460,9 @@ static void KPAppend(NSMutableArray<NSString *> *log, NSString *fmt, ...) {
         // 进程枚举
         NSArray<NSString *> *procs = [self processSnapshot];
         KPAppend(log, @"proc_count=%lu", (unsigned long)procs.count);
+        for (NSUInteger i = 0; i < procs.count && i < 8; i++) {
+            KPAppend(log, @"proc[%lu]=%@", (unsigned long)i, procs[i]);
+        }
 
         // 跨进程读 SpringBoard（mach_vm 直写原语的读侧验证）
         int sbPid = -1;
