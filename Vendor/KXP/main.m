@@ -46,6 +46,8 @@ static void stage_add(const char *name, int rc) {
     s->name = name;
     s->rc = rc;
     s->note[0] = 0;
+    fprintf(stderr, "[KXP] stage done: %s (rc=%d)\n", name, rc);
+    fflush(stderr);
 }
 static void stage_note(const char *fmt, ...) {
     if (!g_nstage) return;
