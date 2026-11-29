@@ -1281,16 +1281,20 @@ static void AXStepLog(NSString *fmt, ...) {
     }
     AXPanelLog(@"INSTALL begin pid=%d ballWin=0x%llx", proc.pid, (unsigned long long)self.remoteWindowAddress);
 
-    self.axClsNSString    = remote_getClass(proc, "NSString");
-    self.axClsCALayer     = remote_getClass(proc, "CALayer");
-    self.axClsCATextLayer = remote_getClass(proc, "CATextLayer");
+    // step47 — CGColor-free / 无文字面板。
+    // 历史实证（BALL_DECOR_LOCKSCREEN_ROOTCAUSE.md）：远程 UIColor→CGColor getter
+    // 和 CATextLayer 远程文字（setString:/setForegroundColor:）是 CoverSheet 锁屏双元凶。
+    // 面板原实现两者全中，tapHandler 一触发就 respring+锁屏。
+    // 这里改为纯 UIWindow + UIColor（红球已验证安全路径：UIView setBackgroundColor:
+    // 接受 UIColor 对象，非 CGColor），不调用任何 CGColor getter，不创建 CATextLayer。
     self.axClsUIColor     = remote_getClass(proc, "UIColor");
     uint64_t clsUIWindow  = remote_getClass(proc, "UIWindow");
     self.axSelAllocInit   = remote_sel(proc, "init");
     uint64_t selPerform   = self.axSelPerform;
-    AXPanelLog(@"classes NSString=%llu CALayer=%llu CATextLayer=%llu UIColor=%llu UIWindow=%llu", (unsigned long long)self.axClsNSString, (unsigned long long)self.axClsCALayer, (unsigned long long)self.axClsCATextLayer, (unsigned long long)self.axClsUIColor, (unsigned long long)clsUIWindow);
-    if (self.axClsCALayer == 0 || self.axClsCATextLayer == 0 || self.axClsNSString == 0 || clsUIWindow == 0) {
-        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"SpringBoard 内解析 CALayer/CATextLayer/NSString/UIWindow 失败");
+    AXPanelLog(@"CGColor-free panel: UIColor=%llu UIWindow=%llu",
+               (unsigned long long)self.axClsUIColor, (unsigned long long)clsUIWindow);
+    if (self.axClsUIColor == 0 || clsUIWindow == 0) {
+        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"SpringBoard 内解析 UIColor/UIWindow 失败");
         return NO;
     }
 
@@ -1306,63 +1310,21 @@ static void AXStepLog(NSString *fmt, ...) {
     [self ax_panelInvokeSetterOn:panelWin selector:"setWindowLevel:" argPtr:&panelLevel argSize:sizeof(panelLevel)];
     BOOL interact = NO;
     [self ax_panelInvokeSetterOn:panelWin selector:"setUserInteractionEnabled:" argPtr:&interact argSize:sizeof(interact)];
-    uint64_t panelWinLayer = [self ax_panelInvokeObjectGetter:"layer" onTarget:panelWin];
-    AXPanelLog(@"panelWin=0x%llx layer=0x%llx", (unsigned long long)panelWin, (unsigned long long)panelWinLayer);
-    if (panelWinLayer == 0) {
-        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"取 panelWin.layer 失败");
-        return NO;
+    // 安全路径：UIView setBackgroundColor: 传 UIColor 对象（与红球 redColor 同款）。
+    uint64_t panelColor = [self ax_panelInvokeObjectGetter:"blackColor" onTarget:self.axClsUIColor];
+    if (panelColor) {
+        [self ax_panelInvokeSetterOn:panelWin selector:"setBackgroundColor:" argPtr:&panelColor argSize:sizeof(panelColor)];
     }
-
-    uint64_t panel = RemoteArbCall(proc, objc_alloc, self.axClsCALayer);
-    if (panel == 0) {
-        if (error) *error = CrossAppError(CrossAppErrorRemoteCallFailed, @"objc_alloc(CALayer)=0");
-        return NO;
-    }
-    remote_msg(proc, panel, selPerform, self.axSelAllocInit, 0, 1, 0);
-    CGRect rootFrame = CGRectMake(0, 0, 320, 260);
-    [self ax_panelInvokeSetterOn:panel selector:"setFrame:" argPtr:&rootFrame argSize:sizeof(rootFrame)];
-    CGFloat radius = 16.0;
-    [self ax_panelInvokeSetterOn:panel selector:"setCornerRadius:" argPtr:&radius argSize:sizeof(radius)];
-    BOOL masks = YES;
-    [self ax_panelInvokeSetterOn:panel selector:"setMasksToBounds:" argPtr:&masks argSize:sizeof(masks)];
-    uint64_t black = [self ax_panelInvokeObjectGetter:"blackColor" onTarget:self.axClsUIColor];
-    CGFloat alpha = 0.72;
-    uint64_t translucent = black ? [self ax_panelInvokeObjectGetter:"colorWithAlphaComponent:" onTarget:black argPtr:&alpha argSize:sizeof(alpha)] : 0;
-    uint64_t blackCG = translucent ? [self ax_panelInvokeObjectGetter:"CGColor" onTarget:translucent] : 0;
-    if (blackCG) [self ax_panelInvokeSetterOn:panel selector:"setBackgroundColor:" argPtr:&blackCG argSize:sizeof(blackCG)];
-    AXPanelLog(@"panel root=0x%llx bgCG=0x%llx", (unsigned long long)panel, (unsigned long long)blackCG);
-
-    uint64_t white = [self ax_panelInvokeObjectGetter:"whiteColor" onTarget:self.axClsUIColor];
-    uint64_t whiteCG = white ? [self ax_panelInvokeObjectGetter:"CGColor" onTarget:white] : 0;
-    const char *rows[3] = {
-        "AX Pro Max CONTROL",
-        "绘制功能 | 进阶功能 | 设置功能",
-        "版本说明 | 主题设置     [退出 HUD]"
-    };
-    for (int i = 0; i < 3; i++) {
-        uint64_t nsStr = [self ax_panelNSStringFromUTF8:rows[i]];
-        if (nsStr == 0) { AXPanelLog(@"row %d string=0 SKIP", i); continue; }
-        uint64_t txt = RemoteArbCall(proc, objc_alloc, self.axClsCATextLayer);
-        if (txt == 0) { AXPanelLog(@"row %d alloc=0 SKIP", i); continue; }
-        remote_msg(proc, txt, selPerform, self.axSelAllocInit, 0, 1, 0);
-        CGRect rowRect = CGRectMake(16, 20 + i * 76, 288, 60);
-        [self ax_panelInvokeSetterOn:txt selector:"setFrame:" argPtr:&rowRect argSize:sizeof(rowRect)];
-        [self ax_panelInvokeSetterOn:txt selector:"setString:" argPtr:&nsStr argSize:sizeof(nsStr)];
-        CGFloat fontSize = (i == 0) ? 20.0 : 15.0;
-        [self ax_panelInvokeSetterOn:txt selector:"setFontSize:" argPtr:&fontSize argSize:sizeof(fontSize)];
-        if (whiteCG) [self ax_panelInvokeSetterOn:txt selector:"setForegroundColor:" argPtr:&whiteCG argSize:sizeof(whiteCG)];
-        [self ax_panelInvokeSetterOn:panel selector:"addSublayer:" argPtr:&txt argSize:sizeof(txt)];
-        AXPanelLog(@"row %d txt=0x%llx added", i, (unsigned long long)txt);
-    }
-
-    [self ax_panelInvokeSetterOn:panelWinLayer selector:"addSublayer:" argPtr:&panel argSize:sizeof(panel)];
+    AXPanelLog(@"panelWin=0x%llx bgUIColor=0x%llx (CGColor-free, no text)",
+               (unsigned long long)panelWin, (unsigned long long)panelColor);
+    uint64_t panel = panelColor;  // 标记安装成功（面板本体就是 window 背景色）
     BOOL hidden = YES;
     [self ax_panelInvokeSetterOn:panelWin selector:"setHidden:" argPtr:&hidden argSize:sizeof(hidden)];
     self.axPanelWindow = panelWin;
-    self.axPanelRootLayer = panel;
+    self.axPanelRootLayer = 0;
     self.axPanelInstalled = YES;
     self.axPanelVisible = NO;
-    AXPanelLog(@"INSTALL done panelWin=0x%llx root=0x%llx hidden=YES", (unsigned long long)panelWin, (unsigned long long)panel);
+    AXPanelLog(@"INSTALL done panelWin=0x%llx hidden=YES (CGColor-free)", (unsigned long long)panelWin);
     return YES;
 }
 
