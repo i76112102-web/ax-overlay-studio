@@ -54,6 +54,26 @@ static void stage_note(const char *fmt, ...) {
     va_end(ap);
 }
 
+/* Immediately mirror the stage table to Documents/kxp_stage.log so a kernel
+ * panic mid-run still leaves the last completed stage on disk. */
+static void stage_sync(void) {
+    NSMutableString *log = [NSMutableString string];
+    for (int i = 0; i < g_nstage; i++) {
+        [log appendFormat:@"[%s] %s %s\n",
+                           g_stages[i].rc == 0 ? "PASS" : "FAIL",
+                           g_stages[i].name, g_stages[i].note];
+    }
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                               withIntermediateDirectories:YES
+                                                attributes:nil
+                                                     error:nil];
+    [log writeToFile:[dir stringByAppendingPathComponent:@"kxp_stage.log"]
+          atomically:YES
+            encoding:NSUTF8StringEncoding
+               error:nil];
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         bool danger = false;
@@ -80,6 +100,7 @@ int main(int argc, char **argv) {
         }
         stage_note("kbase=0x%llx slide=0x%llx",
                    kxp_kbase(), (uint64_t)(int64_t)kxp_kslide());
+        stage_sync();
 
         /* ---- 2. kread sanity ---- */
         {
@@ -88,6 +109,7 @@ int main(int argc, char **argv) {
             stage_add("kread64(kbase)==MH_MAGIC", rc);
             stage_note("0x%llx", magic);
         }
+        stage_sync();
 
         /* ---- 3. kwrite roundtrip on a writable kernel field ---- */
         {
@@ -99,6 +121,7 @@ int main(int argc, char **argv) {
             stage_add("kwrite32 roundtrip", rc);
             stage_note("pcb+chksum 0x%x", back);
         }
+        stage_sync();
 
         /* ---- 4. proc graph ---- */
         {
@@ -109,6 +132,7 @@ int main(int argc, char **argv) {
             stage_note("self=0x%llx pid=%d | SB=0x%llx pid=%d",
                        self, kxp_proc_pid(self), sb, sb ? kxp_proc_pid(sb) : -1);
         }
+        stage_sync();
 
         /* ---- 5. task-port splice self-test (fail-closed) ---- */
         {
@@ -121,9 +145,11 @@ int main(int argc, char **argv) {
             if (rc != 0) {
                 /* splice unusable: stop before it touches any other process */
                 stage_note("splice rejected; refusing cross-proc ops");
+                stage_sync();
                 goto report;
             }
         }
+        stage_sync();
 
         /* ---- 6. cross-process read (optional) ---- */
         if (demo_pid > 0) {
@@ -132,6 +158,7 @@ int main(int argc, char **argv) {
             rc = (map != 0) ? 0 : -1;
             stage_add("cross-proc task->map", rc);
             stage_note("pid %d task=0x%llx map=0x%llx", demo_pid, tt, map);
+            stage_sync();
         }
 
         /* ---- 7. sandbox escape ---- */
@@ -142,6 +169,7 @@ int main(int argc, char **argv) {
             stage_note("write /var/mobile: %s", fd >= 0 ? "ok" : strerror(errno));
             if (fd >= 0) { close(fd); unlink("/var/mobile/.kxp_probe"); }
         }
+        stage_sync();
 
         /* ---- 8. elevate to root ---- */
         {
@@ -150,6 +178,7 @@ int main(int argc, char **argv) {
             stage_add("elevate to uid 0", rc);
             stage_note("uid=%d", getuid());
         }
+        stage_sync();
 
         /* ---- 9. AMFI per-cred policy ---- */
         {
@@ -157,6 +186,7 @@ int main(int argc, char **argv) {
             stage_add("AMFI label drop", dropped >= 0 ? 0 : -1);
             stage_note("slot dropped: %d", dropped);
         }
+        stage_sync();
 
         /* ---- 9b. SpringBoard HUD injection ---- */
         if (hud_path) {
@@ -173,6 +203,7 @@ int main(int argc, char **argv) {
             stage_note("%s marker=%s path=%s",
                        rc == 0 ? "ok" : "fail",
                        seen ? "present" : "missing", hud_path);
+            stage_sync();
         }
 
         /* ---- 10. XPF (kernelcache symbols) ---- */
@@ -181,6 +212,7 @@ int main(int argc, char **argv) {
             stage_add("XPF kernelcache init", rc);
             stage_note("kcall gadget=0x%llx", kxp_kcall_gadget());
         }
+        stage_sync();
 
         /* ---- 11. kcall probe (gated) ---- */
         if (danger) {
@@ -190,6 +222,7 @@ int main(int argc, char **argv) {
             stage_note("available=%d gadget=0x%llx (define KXP_KCALL_VERIFIED "
                        "after verifying arm_kernel_saved_state)", avail,
                        kxp_kcall_gadget());
+            stage_sync();
         }
 
 report:
