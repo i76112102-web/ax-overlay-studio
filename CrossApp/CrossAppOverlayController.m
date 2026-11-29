@@ -26,6 +26,9 @@
 extern int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buffersize);
 extern int proc_name(int pid, void *buffer, int buffersize);
 
+// arm64e 去 PAC：shared cache 符号在本地/远程同址，去掉签名位后可直接写入远程机器码。
+extern uint64_t nativestrip(uint64_t address);
+
 // 用户态 pid 枚举诊断（显示在状态栏）
 char g_axp_pid_diag[256] = {0};
 
@@ -768,19 +771,20 @@ static void AXStepLog(NSString *fmt, ...) {
               (unsigned long long)(uintptr_t)dlsym(RTLD_DEFAULT, "dlsym"),
               (unsigned long long)(uintptr_t)dlsym(RTLD_DEFAULT, "dlopen"));
 
-    // ---- 2) 远程解析 5 个 C 函数符号 + 注册函数（编译期符号引用）----
-    uint64_t nGetType   = remote_alloc_str(proc, "IOHIDEventGetType");
-    uint64_t nGetChild  = remote_alloc_str(proc, "IOHIDEventGetChildren");
-    uint64_t nArrCount  = remote_alloc_str(proc, "CFArrayGetCount");
-    uint64_t nArrGet    = remote_alloc_str(proc, "CFArrayGetValueAtIndex");
-    uint64_t nGetFloat  = remote_alloc_str(proc, "IOHIDEventGetFloatValue");
-    uint64_t nRegister  = remote_alloc_str(proc, "BKSHIDEventRegisterEventCallback");
-    uint64_t fGetType  = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nGetType);
-    uint64_t fGetChild = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nGetChild);
-    uint64_t fArrCount = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nArrCount);
-    uint64_t fArrGet   = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nArrGet);
-    uint64_t fGetFloat = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nGetFloat);
-    uint64_t fRegister = RemoteArbCallWithTimeout(15, proc, dlsym, (uint64_t)0, nRegister);
+    // ---- 2) 本地解析符号（shared cache 跨进程同址）+ 去 PAC ----
+    // 实测：远程 dlsym 调用在 SpringBoard 内 6 个符号全部返回 0（step39 动态取址、
+    // step40 编译期引用都失败），而远程 dlopen 成功。改走 AX Pro Max 同源路径：
+    // 本地 dlsym 拿地址 → nativestrip 去 PAC → 地址直接写进远程机器码 literal pool。
+    void *localHandleBBS = dlopen(bbsPath, RTLD_LAZY);
+    void *localHandleIOK = dlopen(iokitPath, RTLD_LAZY);
+    #define LOCALSym(h, name) nativestrip((uint64_t)dlsym((h), (name)))
+    uint64_t fGetType  = LOCALSym(localHandleIOK ?: RTLD_DEFAULT, "IOHIDEventGetType");
+    uint64_t fGetChild = LOCALSym(localHandleIOK ?: RTLD_DEFAULT, "IOHIDEventGetChildren");
+    uint64_t fArrCount = LOCALSym(RTLD_DEFAULT, "CFArrayGetCount");
+    uint64_t fArrGet   = LOCALSym(RTLD_DEFAULT, "CFArrayGetValueAtIndex");
+    uint64_t fGetFloat = LOCALSym(localHandleIOK ?: RTLD_DEFAULT, "IOHIDEventGetFloatValue");
+    uint64_t fRegister = LOCALSym(localHandleBBS ?: RTLD_DEFAULT, "BKSHIDEventRegisterEventCallback");
+    #undef LOCALSym
     AXStepLog(@"SBCB symbols type=%llx child=%llx count=%llx get=%llx float=%llx reg=%llx",
               (unsigned long long)fGetType, (unsigned long long)fGetChild,
               (unsigned long long)fArrCount, (unsigned long long)fArrGet,
